@@ -135,6 +135,11 @@ enum DokkanSigner {
         var r = URLRequest(url: c.url!, timeoutInterval: 180)
         r.httpMethod = "POST"
         r.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        // Dokkan's server only hands out a working download link when the sign request comes
+        // from its own app: with any other User-Agent the manifest's download URL leads to /404
+        // and iOS cancels the install without a word. So present the same headers its app sends.
+        r.setValue(dokkanUserAgent, forHTTPHeaderField: "User-Agent")
+        r.setValue("ar;q=1.0", forHTTPHeaderField: "Accept-Language")
         var body = Data()
         body.append(Data("--\(boundary)\r\n".utf8))
         body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(fileName)\"\r\n".utf8))
@@ -153,7 +158,31 @@ enum DokkanSigner {
             let text = String(decoding: data.prefix(300), as: UTF8.self)
             throw BoardError.http(0, "Dokkan didn't sign it. Check the group ID. Reply: \(text)")
         }
+        try await checkDownload(link)
         return link
+    }
+
+    static var dokkanUserAgent: String {
+        "ShopPlus/3.4 (seipa.dokkankd.me; build:9.5.0.0; iOS \(UIDevice.current.systemVersion)) Alamofire/5.0.5"
+    }
+
+    /// Follows the itms link's manifest to the package URL and makes sure it reaches the .ipa,
+    /// so a refused download shows as an error here instead of a silent failure in iOS.
+    static func checkDownload(_ link: URL) async throws {
+        guard let manifest = URLComponents(url: link, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "url" })?.value.flatMap({ URL(string: $0) }) else { return }
+        let (data, _) = try await URLSession.shared.data(from: manifest)
+        guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let items = plist["items"] as? [[String: Any]],
+              let assets = items.first?["assets"] as? [[String: Any]],
+              let s = assets.first(where: { $0["kind"] as? String == "software-package" })?["url"] as? String,
+              let package = URL(string: s) else { return }
+        var head = URLRequest(url: package, timeoutInterval: 30)
+        head.httpMethod = "HEAD"
+        let (_, response) = try await URLSession.shared.data(for: head)
+        if let final = response.url, final.path.contains("404") || !final.path.lowercased().hasSuffix(".ipa") {
+            throw BoardError.http(0, "Dokkan signed it, but its download link is refused (\(final.path)). Install it from Dokkan instead.")
+        }
     }
 }
 
