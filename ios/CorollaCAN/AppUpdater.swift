@@ -70,7 +70,8 @@ final class AppUpdater {
         }
     }
 
-    func download() async {
+    /// `open` is the view's SwiftUI `openURL` action, used to hand the install link to iOS.
+    func download(open: OpenURLAction) async {
         guard let release = latest else { return }
         guard let version = latestVersion else { return }
         // CI names it CorollaCAN-<version>-unsigned.ipa (see .github/workflows/ios.yml)
@@ -94,7 +95,7 @@ final class AppUpdater {
                 phase = .signing
                 let link = try await DokkanSigner.sign(data, fileName: ipa.name, group: dokkanGroup.trimmingCharacters(in: .whitespaces))
                 phase = .installing
-                _ = await UIApplication.shared.open(link)
+                open(link)
                 // iOS shows its Install prompt; installing replaces (and quits) this app.
                 phase = .ready(file)
             } else {
@@ -163,7 +164,13 @@ enum DokkanSigner {
     }
 
     static var dokkanUserAgent: String {
-        "ShopPlus/3.4 (seipa.dokkankd.me; build:9.5.0.0; iOS \(UIDevice.current.systemVersion)) Alamofire/5.0.5"
+        "ShopPlus/3.4 (seipa.dokkankd.me; build:9.5.0.0; iOS \(osVersion)) Alamofire/5.0.5"
+    }
+
+    /// iOS version as Settings shows it ("27.2.1", or "27.2" when there's no patch number).
+    static var osVersion: String {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return v.patchVersion > 0 ? "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)" : "\(v.majorVersion).\(v.minorVersion)"
     }
 
     /// Follows the itms link's manifest to the package URL and makes sure it reaches the .ipa,
@@ -189,6 +196,7 @@ enum DokkanSigner {
 /// Settings > App update
 struct AppUpdatePage: View {
     @Environment(AppUpdater.self) private var updater
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         Form {
@@ -224,7 +232,7 @@ struct AppUpdatePage: View {
                     case .ready where updater.canSignDirectly:
                         Text("Tap **Install** in the iOS prompt. If it didn't appear, try again.")
                             .font(.footnote)
-                        Button("Update now again") { Task { await updater.download() } }
+                        Button("Update now again") { Task { await updater.download(open: openURL) } }
                     case let .ready(file):
                         Button {
                             openDokkan()
@@ -236,10 +244,10 @@ struct AppUpdatePage: View {
                             .foregroundStyle(.secondary)
                     default:
                         if updater.canSignDirectly {
-                            Button("Update now to \(updater.latestVersion ?? "")") { Task { await updater.download() } }
+                            Button("Update now to \(updater.latestVersion ?? "")") { Task { await updater.download(open: openURL) } }
                                 .bold()
                         } else {
-                            Button("Download \(updater.latestVersion ?? "")") { Task { await updater.download() } }
+                            Button("Download \(updater.latestVersion ?? "")") { Task { await updater.download(open: openURL) } }
                                 .bold()
                         }
                     }
@@ -266,7 +274,7 @@ struct AppUpdatePage: View {
     /// Dokkan's own URL scheme with nothing after it: just launches the app.
     private func openDokkan() {
         guard let url = URL(string: "emad.seipa.app://") else { return }
-        UIApplication.shared.open(url)
+        openURL(url)
     }
 }
 
