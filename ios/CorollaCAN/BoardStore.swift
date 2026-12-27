@@ -108,7 +108,9 @@ final class BoardStore {
     }
 
     private func discover() async {
-        if let found = await firstAnswering(candidates, timeout: 2.5) ?? (await firstAnswering(hotspotRange, timeout: 1.5)) {
+        var found = await firstAnswering(candidates, timeout: 2.5)
+        if found == nil { found = await firstAnswering(hotspotRange, timeout: 1.5) }
+        if let found {
             client = BoardClient(host: found.0)
             stats = found.1
             failures = 0
