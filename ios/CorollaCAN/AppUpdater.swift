@@ -3,8 +3,9 @@ import Observation
 import SwiftUI
 
 /// Self-update for a sideloaded app: finds a newer "app-<version>" release on GitHub, downloads the
-/// unsigned .ipa (checked against SHA256SUMS.txt) into Documents/Updates, and hands it to the share
-/// sheet so the signing app (Dokkan) can sign and install it.
+/// unsigned .ipa (checked against SHA256SUMS.txt) into Documents/Updates, then opens the Files app at
+/// that file. Tapping an .ipa in Files opens it in Dokkan (the owner of .ipa files), which signs and
+/// installs it. Share sheet > Dokkan does NOT work: Dokkan ignores files handed over that way.
 @MainActor
 @Observable
 final class AppUpdater {
@@ -108,11 +109,12 @@ struct AppUpdatePage: View {
                     case .downloading:
                         HStack { ProgressView(); Text("Downloading…").foregroundStyle(.secondary) }
                     case let .ready(file):
-                        ShareLink(item: file) {
-                            Label("Open in Dokkan to install", systemImage: "square.and.arrow.up")
-                                .bold()
+                        Button {
+                            openInFiles(file)
+                        } label: {
+                            Label("Show in Files", systemImage: "folder").bold()
                         }
-                        Text("In the share sheet pick **دكـان KD**. It signs and installs the update; this app then restarts as \(updater.latestVersion ?? "the new version").")
+                        Text("Files opens at **\(file.lastPathComponent)**. **Tap the file** (don't use Share): it opens in دكـان KD, which signs and installs \(updater.latestVersion ?? "the update").")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     default:
@@ -135,5 +137,11 @@ struct AppUpdatePage: View {
         .navigationTitle("App update")
         .navigationBarTitleDisplayMode(.inline)
         .task { await updater.check() }
+    }
+
+    /// shareddocuments://<path> opens the Files app at that file.
+    private func openInFiles(_ file: URL) {
+        guard let url = URL(string: "shareddocuments://" + file.path(percentEncoded: true)) else { return }
+        UIApplication.shared.open(url)
     }
 }
