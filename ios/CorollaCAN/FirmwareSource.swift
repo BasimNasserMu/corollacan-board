@@ -34,33 +34,39 @@ enum FirmwareSource {
     /// Each OTA slot on the board is 0x140000 bytes.
     static let slotSize = 0x140000
 
-    private static let decoder: JSONDecoder = {
-        let d = JSONDecoder()
-        d.keyDecodingStrategy = .convertFromSnakeCase
-        d.dateDecodingStrategy = .iso8601
-        return d
-    }()
-
     static func version(ofTag tag: String) -> String {
         tag.hasPrefix("fw-") ? String(tag.dropFirst(3)) : tag
     }
 
-    /// All releases of the repo (firmware "fw-*" and app "app-*").
+    /// All releases of the repo (firmware "fw-*" and app "app-*"), from the public releases feed.
     static func releases() async throws -> [GitHubRelease] {
-        var r = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=50")!)
-        r.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        let data = try await fetch(URL(string: "https://github.com/\(repo)/releases.atom")!)
+        let parser = ReleaseFeedParser()
+        let xml = XMLParser(data: data)
+        xml.delegate = parser
+        guard xml.parse() else { throw BoardError.http(0, "Couldn't read the GitHub releases feed.") }
+        return parser.releases
+    }
+
+    /// GET that fails on anything but HTTP 200 (a missing release file is a 404 page, not data).
+    static func fetch(_ url: URL) async throws -> Data {
+        var r = URLRequest(url: url)
         r.cachePolicy = .reloadIgnoringLocalCacheData
         let (data, response) = try await URLSession.shared.data(for: r)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            if http.statusCode == 404 { throw Failure.missingAsset(url.lastPathComponent) }
+            if http.statusCode == 403 || http.statusCode == 429 {
+                throw BoardError.http(http.statusCode, "GitHub is limiting requests from this network right now. Try again in a few minutes.")
+            }
             throw BoardError.http(http.statusCode, "GitHub answered HTTP \(http.statusCode).")
         }
-        return try decoder.decode([GitHubRelease].self, from: data)
+        return data
     }
 
     /// The newest published (not draft, not prerelease) release whose tag starts with `prefix`.
     static func newest(_ prefix: String, in releases: [GitHubRelease]) -> GitHubRelease? {
         releases
-            .filter { !$0.draft && !$0.prerelease && $0.tagName.hasPrefix(prefix) }
+            .filter { $0.tagName.hasPrefix(prefix) }
             .max { Version.isNewer(String($1.tagName.dropFirst(prefix.count)), than: String($0.tagName.dropFirst(prefix.count))) }
     }
 
@@ -83,10 +89,8 @@ enum FirmwareSource {
 
     /// Downloads firmware.bin and checks it against SHA256SUMS.txt.
     static func download(_ release: GitHubRelease) async throws -> Image {
-        guard let bin = release.asset("firmware.bin") else { throw Failure.missingAsset("firmware.bin") }
-        guard let sums = release.asset("SHA256SUMS.txt") else { throw Failure.missingAsset("SHA256SUMS.txt") }
-        let (sumData, _) = try await URLSession.shared.data(from: sums.browserDownloadUrl)
-        let (data, _) = try await URLSession.shared.data(from: bin.browserDownloadUrl)
+        let sumData = try await fetch(release.asset("SHA256SUMS.txt").browserDownloadUrl)
+        let data = try await fetch(release.asset("firmware.bin").browserDownloadUrl)
         let digest = sha256(data)
         guard listedSha256(sumData, for: "firmware.bin") == digest else { throw Failure.checksum }
         try validate(data)
@@ -111,5 +115,63 @@ enum FirmwareSource {
 
     static func sha256(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Reads <entry> elements of a GitHub releases.atom feed.
+private final class ReleaseFeedParser: NSObject, XMLParserDelegate {
+    private(set) var releases: [GitHubRelease] = []
+    private var inEntry = false
+    private var text = ""
+    private var id = "", title = "", content = "", updated = "", link = ""
+
+    func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?,
+                qualifiedName: String?, attributes: [String: String] = [:]) {
+        text = ""
+        if name == "entry" {
+            inEntry = true
+            id = ""; title = ""; content = ""; updated = ""; link = ""
+        } else if inEntry, name == "link", let href = attributes["href"] {
+            link = href
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        text += string
+    }
+
+    func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
+        guard inEntry else { return }
+        switch name {
+        case "id": id = text
+        case "title": title = text
+        case "content": content = text
+        case "updated": updated = text
+        case "entry":
+            inEntry = false
+            // id ends with ".../<tag>"; the tag is also the last part of the release link
+            let tag = String(link.split(separator: "/").last ?? id.split(separator: "/").last ?? "")
+            guard !tag.isEmpty, let url = URL(string: link) else { return }
+            releases.append(GitHubRelease(
+                tagName: tag,
+                name: title,
+                body: Self.plainText(content),
+                publishedAt: ISO8601DateFormatter().date(from: updated),
+                htmlUrl: url))
+        default: break
+        }
+        text = ""
+    }
+
+    /// The feed's notes are HTML; keep the text.
+    static func plainText(_ html: String) -> String {
+        var s = html.replacingOccurrences(of: "<li>", with: "• ")
+        s = s.replacingOccurrences(of: "</li>", with: "\n").replacingOccurrences(of: "</p>", with: "\n")
+        s = s.replacingOccurrences(of: "<br>", with: "\n")
+        s = s.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        for (k, v) in ["&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"", "&#39;": "'"] {
+            s = s.replacingOccurrences(of: k, with: v)
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

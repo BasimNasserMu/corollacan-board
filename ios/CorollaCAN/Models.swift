@@ -163,25 +163,27 @@ struct BoardReply: Decodable {
     let message: String
 }
 
-/// GitHub releases API (only the fields used)
-struct GitHubRelease: Decodable, Identifiable {
-    struct Asset: Decodable {
+/// A GitHub release, read from the repo's public releases feed (releases.atom). Files are fetched
+/// from the fixed github.com/<repo>/releases/download/<tag>/<name> links; CI names them predictably.
+/// (The REST API is avoided: it allows 60 anonymous requests per hour per IP, and a mobile network's
+/// shared IP often has none left, which shows as HTTP 403.)
+struct GitHubRelease: Identifiable, Equatable {
+    struct Asset {
         let name: String
         let browserDownloadUrl: URL
-        let size: Int
     }
 
-    let id: Int
     let tagName: String
     let name: String?
     let body: String?
-    let draft: Bool
-    let prerelease: Bool
     let publishedAt: Date?
     let htmlUrl: URL
-    let assets: [Asset]
 
-    func asset(_ name: String) -> Asset? { assets.first { $0.name == name } }
+    var id: String { tagName }
+
+    func asset(_ name: String) -> Asset {
+        Asset(name: name, browserDownloadUrl: URL(string: "https://github.com/\(FirmwareSource.repo)/releases/download/\(tagName)/\(name)")!)
+    }
 }
 
 /// Dotted version compare: "1.10" > "1.9".

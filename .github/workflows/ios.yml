@@ -27,6 +27,8 @@ jobs:
         working-directory: ios
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # release notes list the commits since the previous release
 
       - name: Show Xcode
         run: xcodebuild -version
@@ -94,6 +96,11 @@ jobs:
           f="CorollaCAN-${APP_VERSION}-unsigned.ipa"
           cp CorollaCAN-unsigned.ipa "$f"
           shasum -a 256 "$f" > SHA256SUMS.txt
+          prev=$(git tag -l 'app-*' --sort=-v:refname | head -1)
+          range="${prev:+$prev..}HEAD"
+          git log --no-merges --format='- %s' $range -- . > notes.md
+          test -s notes.md || echo "- (no ios changes listed)" > notes.md
+          cat notes.md
           gh release create "$tag" "$f" SHA256SUMS.txt --target "$GITHUB_SHA" \
-            --title "iOS app ${APP_VERSION} (build ${APP_BUILD})" --generate-notes
+            --title "iOS app ${APP_VERSION} (build ${APP_BUILD})" --notes-file notes.md
           echo "Published $tag" | tee -a "$GITHUB_STEP_SUMMARY"

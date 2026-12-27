@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # release notes list the commits since the previous release
 
       - uses: actions/setup-python@v5
         with:
@@ -61,6 +63,11 @@ jobs:
             echo "$tag already released; bump FW_VERSION to publish a new one."
             exit 0
           fi
+          prev=$(git tag -l 'fw-*' --sort=-v:refname | head -1)
+          range="${prev:+$prev..}HEAD"
+          git log --no-merges --format='- %s' $range -- firmware > notes.md
+          test -s notes.md || echo "- (no firmware changes listed)" > notes.md
+          cat notes.md
           gh release create "$tag" out/firmware.bin out/SHA256SUMS.txt --target "$GITHUB_SHA" \
-            --title "Firmware ${version}" --generate-notes
+            --title "Firmware ${version}" --notes-file notes.md
           echo "Published $tag" | tee -a "$GITHUB_STEP_SUMMARY"

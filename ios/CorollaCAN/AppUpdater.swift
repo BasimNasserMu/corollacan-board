@@ -49,20 +49,16 @@ final class AppUpdater {
 
     func download() async {
         guard let release = latest else { return }
-        guard let ipa = release.assets.first(where: { $0.name.hasSuffix(".ipa") }) else {
-            phase = .failed("The release has no .ipa file.")
-            return
-        }
+        guard let version = latestVersion else { return }
+        // CI names it CorollaCAN-<version>-unsigned.ipa (see .github/workflows/ios.yml)
+        let ipa = release.asset("CorollaCAN-\(version)-unsigned.ipa")
         phase = .downloading
         do {
-            let (tmp, _) = try await URLSession.shared.download(from: ipa.browserDownloadUrl)
-            let data = try Data(contentsOf: tmp)
-            if let sums = release.asset("SHA256SUMS.txt") {
-                let (sumData, _) = try await URLSession.shared.data(from: sums.browserDownloadUrl)
-                guard FirmwareSource.listedSha256(sumData, for: ipa.name) == FirmwareSource.sha256(data) else {
-                    phase = .failed("The download doesn't match its SHA-256 checksum. Try again.")
-                    return
-                }
+            let data = try await FirmwareSource.fetch(ipa.browserDownloadUrl)
+            let sumData = try await FirmwareSource.fetch(release.asset("SHA256SUMS.txt").browserDownloadUrl)
+            guard FirmwareSource.listedSha256(sumData, for: ipa.name) == FirmwareSource.sha256(data) else {
+                phase = .failed("The download doesn't match its SHA-256 checksum. Try again.")
+                return
             }
             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             let dir = docs.appendingPathComponent("Updates", isDirectory: true)
