@@ -85,6 +85,8 @@ final class BoardStore {
         let manual = manualHost.trimmingCharacters(in: .whitespaces)
         if !manual.isEmpty { list.append(manual) }
         if let last = UserDefaults.standard.string(forKey: "lastHost") { list.append(last) }
+        // the board's address on its Wi-Fi network: the way in when its own hotspot is off
+        if let sta = UserDefaults.standard.string(forKey: "lastStaIp") { list.append(sta) }
         list += ["corollacan.local", "192.168.4.1"]
         var seen = Set<String>()
         return list.filter { seen.insert($0).inserted }
@@ -119,10 +121,27 @@ final class BoardStore {
         link = .searching
     }
 
+    /// Talk to the board at this address from now on (e.g. its Wi-Fi IP before the hotspot turns off).
+    func use(host: String) {
+        client = BoardClient(host: host)
+        failures = 0
+        link = .connected(host)
+        UserDefaults.standard.set(host, forKey: "lastHost")
+    }
+
+    private func remember(_ s: BoardStats) {
+        if let ip = s.wifiClient?.ip, s.wifiClient?.connected == true {
+            UserDefaults.standard.set(ip, forKey: "lastStaIp")
+        }
+    }
+
     /// Refresh stats right now (after a settings change).
     func refreshStats() async {
         guard let client else { return }
-        if let s = try? await client.get("/api/stats", as: BoardStats.self) { stats = s }
+        if let s = try? await client.get("/api/stats", as: BoardStats.self) {
+            stats = s
+            remember(s)
+        }
     }
 
     private func step() async {
@@ -135,7 +154,9 @@ final class BoardStore {
             car = try await client.get("/api/state", as: CarState.self, timeout: 3)
             tick += 1
             if stats == nil || tick % 4 == 0 {
-                stats = try await client.get("/api/stats", as: BoardStats.self, timeout: 3)
+                let s = try await client.get("/api/stats", as: BoardStats.self, timeout: 3)
+                stats = s
+                remember(s)
             }
             failures = 0
             lastSeen = Date()
@@ -155,6 +176,7 @@ final class BoardStore {
         if let found {
             client = BoardClient(host: found.0)
             stats = found.1
+            remember(found.1)
             failures = 0
             lastSeen = Date()
             link = .connected(found.0)

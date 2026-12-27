@@ -12,6 +12,18 @@ struct BoardStats: Decodable, Equatable, Sendable {
         let rssi: Int?
     }
 
+    /// The board's own hotspot: "always" on, or "auto" (off while the board is on a Wi-Fi network).
+    struct Hotspot: Decodable, Equatable, Sendable {
+        let mode: String
+        let on: Bool
+        /// Seconds left to confirm auto over Wi-Fi before the board goes back to always on.
+        let confirmS: Int?
+        /// Whether this /api/stats request reached the board over its Wi-Fi link (not the hotspot).
+        let viaSta: Bool?
+
+        var isAuto: Bool { mode == "auto" }
+    }
+
     struct OtherSlot: Decodable, Equatable, Sendable {
         let partition: String
         let built: String
@@ -41,6 +53,7 @@ struct BoardStats: Decodable, Equatable, Sendable {
     let apIp: String?
     let adminDefault: Bool?
     let fwOther: OtherSlot?
+    let ap: Hotspot?  // firmware 1.4+
 
     /// "tcan485-lo 1.3" -> "1.3"
     var version: String { fw.split(separator: " ").last.map(String.init) ?? fw }
@@ -155,6 +168,7 @@ struct BoardConfig: Decodable, Equatable {
     let hostname: String
     let apSsid: String
     let adminDefault: Bool
+    let apMode: String?  // firmware 1.4+
 }
 
 /// The board's {"ok": .., "message": ..} replies
