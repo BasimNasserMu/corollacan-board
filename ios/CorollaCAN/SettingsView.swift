@@ -1,222 +1,428 @@
 import SwiftUI
 
+// Settings: a short main list, one subpage per topic. Every action shows its result right under
+// its own button (ActionStatus), not in a shared message at the bottom.
+
 struct SettingsView: View {
     @Environment(BoardStore.self) private var store
 
-    @State private var hostField = ""
-    @State private var passwordField = ""
-    @State private var config: BoardConfig?
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    NavigationLink {
+                        ConnectionPage()
+                    } label: {
+                        SettingsRow("Connection", "antenna.radiowaves.left.and.right", .blue) {
+                            LinkStatusText().font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                    NavigationLink {
+                        PasswordPage()
+                    } label: {
+                        SettingsRow("Admin password", "key.fill", .orange) { PasswordCheckText() }
+                    }
+                }
+
+                Section("Board") {
+                    NavigationLink {
+                        WifiPage()
+                    } label: {
+                        SettingsRow("Wi-Fi networks", "wifi", .green) {
+                            Text(wifiSummary).foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(!store.isConnected)
+                    NavigationLink {
+                        BoardPage()
+                    } label: {
+                        SettingsRow("Status LED and info", "cpu", .purple) {
+                            Text(store.stats?.led == false ? "LED off" : store.stats?.led == true ? "LED on" : "")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(!store.isConnected)
+                }
+
+                Section("About") {
+                    LabeledContent("App version", value: appVersion)
+                    if let v = store.stats?.version { LabeledContent("Board firmware", value: v) }
+                    Link("Releases on GitHub", destination: FirmwareSource.releasesPage)
+                    if let client = store.client {
+                        Link("Board web page", destination: client.url("/"))
+                    }
+                }
+            }
+            .navigationTitle("Settings")
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { LinkBadge() } }
+            .task(id: store.isConnected) {
+                if store.isConnected, store.config == nil { await store.loadConfig() }
+            }
+        }
+    }
+
+    private var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        let v = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let b = info?["CFBundleVersion"] as? String ?? "?"
+        return "\(v) (\(b))"
+    }
+
+    private var wifiSummary: String {
+        guard let c = store.config else { return "" }
+        let names = [c.ssid1, c.ssid2].filter { !$0.isEmpty }
+        return names.isEmpty ? "None" : names.joined(separator: ", ")
+    }
+}
+
+/// Icon in a coloured rounded square, title, and a value on the right (like iOS Settings).
+private struct SettingsRow<Value: View>: View {
+    let title: String
+    let icon: String
+    let color: Color
+    let value: Value
+
+    init(_ title: String, _ icon: String, _ color: Color, @ViewBuilder value: () -> Value) {
+        self.title = title
+        self.icon = icon
+        self.color = color
+        self.value = value()
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 30, height: 30)
+                .background(color, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            Text(title)
+            Spacer(minLength: 8)
+            value.lineLimit(1)
+        }
+    }
+}
+
+/// "Works" / "Wrong" / "Not set" for the saved admin password.
+private struct PasswordCheckText: View {
+    @Environment(BoardStore.self) private var store
+
+    var body: some View {
+        switch store.passwordCheck {
+        case .checking:
+            ProgressView()
+        case .ok:
+            Label("Works", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+        case .wrong:
+            Label("Wrong", systemImage: "xmark.circle.fill").foregroundStyle(.red)
+        case .failed:
+            Label("Not checked", systemImage: "exclamationmark.circle").foregroundStyle(.yellow)
+        case .unknown:
+            Text(store.adminPassword.isEmpty ? "Not set" : "Saved").foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: - action feedback
+
+/// What happened to the last tap of a button, shown right below it.
+enum ActionState: Equatable {
+    case idle
+    case working(String)
+    case done(String)
+    case failed(String)
+
+    var isWorking: Bool {
+        if case .working = self { return true }
+        return false
+    }
+}
+
+private struct ActionStatus: View {
+    let state: ActionState
+
+    var body: some View {
+        switch state {
+        case .idle:
+            EmptyView()
+        case let .working(text):
+            HStack(spacing: 8) {
+                ProgressView()
+                Text(text).foregroundStyle(.secondary)
+            }
+        case let .done(text):
+            Label(text, systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+        case let .failed(text):
+            Label(text, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
+        }
+    }
+}
+
+// MARK: - Connection
+
+private struct ConnectionPage: View {
+    @Environment(BoardStore.self) private var store
+    @State private var host = ""
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("Status") { LinkStatusText() }
+                if let w = store.stats?.wifiClient, w.connected {
+                    LabeledContent("Board's Wi-Fi", value: "\(w.ssid ?? "?"), \(w.rssi.map { "\($0) dBm" } ?? "")")
+                    if let ip = w.ip { LabeledContent("Board's IP", value: ip) }
+                }
+                Button("Reconnect") { store.reconnect() }
+            }
+            Section {
+                TextField("e.g. 192.168.4.42", text: $host)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .onSubmit { store.manualHost = host }
+                Button("Use this address") { store.manualHost = host }
+                    .disabled(host == store.manualHost)
+                if !store.manualHost.isEmpty {
+                    Button("Clear", role: .destructive) {
+                        host = ""
+                        store.manualHost = ""
+                    }
+                }
+            } header: {
+                Text("Address (optional)")
+            } footer: {
+                Text("Leave empty to find the board on its own: corollacan.local, the board's hotspot CorollaCAN (192.168.4.1), and the iPhone Personal Hotspot range.")
+            }
+        }
+        .navigationTitle("Connection")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { host = store.manualHost }
+    }
+}
+
+// MARK: - Admin password
+
+private struct PasswordPage: View {
+    @Environment(BoardStore.self) private var store
+    @State private var password = ""
+    @State private var newPassword = ""
+    @State private var confirm = ""
+    @State private var change: ActionState = .idle
+
+    var body: some View {
+        Form {
+            Section {
+                SecureField("Admin password", text: $password)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .onSubmit { Task { await saveAndTest() } }
+                Button("Save and test") { Task { await saveAndTest() } }
+                    .disabled(password.isEmpty || !store.isConnected || store.passwordCheck == .checking)
+                testResult
+            } header: {
+                Text("Password the app uses")
+            } footer: {
+                Text("Needed for Wi-Fi settings, firmware updates, rollback and restart. The default is corolla2021. Kept in this iPhone's Keychain.")
+            }
+
+            Section {
+                SecureField("New password (8+ characters)", text: $newPassword)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                SecureField("Repeat new password", text: $confirm)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Change on the board") { Task { await changePassword() } }
+                    .disabled(newPassword.count < 8 || newPassword != confirm || store.passwordCheck != .ok || change.isWorking)
+                if newPassword.count >= 8, !confirm.isEmpty, newPassword != confirm {
+                    Text("The two passwords don't match.").foregroundStyle(.red)
+                }
+                ActionStatus(state: change)
+            } header: {
+                Text("Change the board's password")
+            } footer: {
+                if store.config?.adminDefault == true {
+                    Text("The board still uses the default password.").foregroundStyle(.yellow)
+                } else if store.passwordCheck != .ok {
+                    Text("Save a working password above first.")
+                }
+            }
+        }
+        .navigationTitle("Admin password")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { password = store.adminPassword }
+    }
+
+    @ViewBuilder private var testResult: some View {
+        switch store.passwordCheck {
+        case .checking:
+            ActionStatus(state: .working("Testing on the board…"))
+        case .ok:
+            ActionStatus(state: .done("Password works. Saved on this iPhone."))
+        case .wrong:
+            ActionStatus(state: .failed("Wrong password: the board refused it."))
+        case let .failed(why):
+            ActionStatus(state: .failed("Couldn't test it: \(why)"))
+        case .unknown:
+            if !store.isConnected {
+                Text("Connect to the board to test the password.").foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func saveAndTest() async {
+        store.adminPassword = password
+        await store.loadConfig()
+    }
+
+    private func changePassword() async {
+        guard let client = store.client else { return }
+        change = .working("Changing…")
+        do {
+            try await client.post("/api/config", form: ["admin": newPassword], password: store.adminPassword)
+            store.adminPassword = newPassword
+            password = newPassword
+            newPassword = ""
+            confirm = ""
+            await store.loadConfig()
+            change = .done("Changed on the board and saved on this iPhone.")
+        } catch {
+            change = .failed(error.localizedDescription)
+        }
+    }
+}
+
+// MARK: - Wi-Fi
+
+private struct WifiPage: View {
+    @Environment(BoardStore.self) private var store
     @State private var ssid1 = ""
     @State private var pass1 = ""
     @State private var ssid2 = ""
     @State private var pass2 = ""
-    @State private var newAdmin = ""
-    @State private var message: String?
-    @State private var failed = false
-    @State private var working = false
-    @State private var ledOn = true
+    @State private var save: ActionState = .idle
+    @State private var loaded = false
 
     var body: some View {
-        NavigationStack {
-            Form {
-                connectionSection
-                passwordSection
-                if store.isConnected {
-                    boardSection
-                    wifiSection
-                    adminSection
-                }
-                if let message {
-                    Section {
-                        Label(message, systemImage: failed ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                            .foregroundStyle(failed ? .red : .green)
+        Form {
+            if store.config == nil {
+                Section {
+                    if store.passwordCheck == .checking {
+                        ActionStatus(state: .working("Loading…"))
+                    } else {
+                        NavigationLink("Enter the admin password first") { PasswordPage() }
                     }
                 }
-                aboutSection
-            }
-            .navigationTitle("Settings")
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { LinkBadge() } }
-            .onAppear {
-                hostField = store.manualHost
-                passwordField = store.adminPassword
-                if let led = store.stats?.led { ledOn = led }
-            }
-            .task(id: store.isConnected) { if store.isConnected { await loadConfig() } }
-            .disabled(working)
-        }
-    }
-
-    // MARK: sections
-
-    private var connectionSection: some View {
-        Section {
-            LabeledContent("Status") { LinkStatusText() }
-            TextField("Address (optional), e.g. 192.168.4.42", text: $hostField)
-                .keyboardType(.URL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .onSubmit { store.manualHost = hostField }
-            Button("Reconnect") {
-                store.manualHost = hostField
-                store.reconnect()
-            }
-        } header: {
-            Text("Connection")
-        } footer: {
-            Text("The app tries this address first, then corollacan.local, the board's own hotspot (192.168.4.1) and the iPhone hotspot range.")
-        }
-    }
-
-    private var passwordSection: some View {
-        Section {
-            SecureField("Admin password", text: $passwordField)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            Button("Save and test") {
-                store.adminPassword = passwordField
-                Task { await loadConfig(report: true) }
-            }
-            .disabled(!store.isConnected)
-        } header: {
-            Text("Admin password")
-        } footer: {
-            Text("Needed for settings, updates and rollback. The default is corolla2021. Kept in this iPhone's Keychain.")
-        }
-    }
-
-    private var boardSection: some View {
-        Section("Board") {
-            Toggle("Status LED", isOn: $ledOn)
-                .onChange(of: ledOn) { _, on in
-                    guard on != store.stats?.led else { return }
-                    Task { await setLed(on) }
-                }
-            if let s = store.stats {
-                LabeledContent("Board address (own hotspot)", value: s.apIp ?? "192.168.4.1")
-                if let mac = s.mac { LabeledContent("MAC", value: mac) }
-            }
-        }
-    }
-
-    private var wifiSection: some View {
-        Section {
-            if config == nil {
-                Text(store.adminPassword.isEmpty ? "Enter the admin password above to see the networks." : "Loading…")
-                    .foregroundStyle(.secondary)
             } else {
-                TextField("Network 1 (phone hotspot)", text: $ssid1)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                SecureField("Password (empty = keep)", text: $pass1)
-                TextField("Network 2 (home Wi-Fi, optional)", text: $ssid2)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                SecureField("Password (empty = keep)", text: $pass2)
-                Button("Save networks") { Task { await saveNetworks() } }
-            }
-        } header: {
-            Text("Wi-Fi the board joins")
-        } footer: {
-            Text("The board keeps its own CorollaCAN hotspot and also joins one of these, switching between them every 20 s until one connects. Saving can drop this connection for a moment.")
-        }
-    }
-
-    private var adminSection: some View {
-        Section {
-            SecureField("New admin password (8+ characters)", text: $newAdmin)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            Button("Change admin password") { Task { await changeAdmin() } }
-                .disabled(newAdmin.count < 8 || config == nil)
-            if config?.adminDefault == true {
-                Label("The board still uses the default password.", systemImage: "exclamationmark.shield")
-                    .foregroundStyle(.yellow)
-            }
-        } header: {
-            Text("Change admin password")
-        }
-    }
-
-    private var aboutSection: some View {
-        Section("About") {
-            LabeledContent("App", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")
-            Link("Releases on GitHub", destination: FirmwareSource.releasesPage)
-            if let client = store.client {
-                Link("Board web page", destination: client.url("/"))
+                Section {
+                    TextField("Name", text: $ssid1)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField("Password (empty = keep the saved one)", text: $pass1)
+                } header: {
+                    Text("Network 1: phone hotspot")
+                }
+                Section {
+                    TextField("Name (optional)", text: $ssid2)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField("Password (empty = keep the saved one)", text: $pass2)
+                } header: {
+                    Text("Network 2: home Wi-Fi")
+                } footer: {
+                    Text("The board always keeps its own CorollaCAN hotspot, and also joins one of these. It switches between them every 20 s until one connects.")
+                }
+                Section {
+                    Button("Save networks") { Task { await saveNetworks() } }
+                        .disabled(!changed || save.isWorking)
+                    ActionStatus(state: save)
+                } footer: {
+                    Text("Saving makes the board rejoin Wi-Fi, which can drop this connection for a few seconds.")
+                }
             }
         }
+        .navigationTitle("Wi-Fi networks")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear(perform: fill)
+        .onChange(of: store.config) { _, _ in fill() }
     }
 
-    // MARK: actions
-
-    private func loadConfig(report: Bool = false) async {
-        guard let client = store.client, !store.adminPassword.isEmpty else { return }
-        do {
-            let c = try await client.get("/api/config", as: BoardConfig.self, password: store.adminPassword)
-            config = c
-            ssid1 = c.ssid1
-            ssid2 = c.ssid2
-            ledOn = c.led
-            if report { say("Password OK.") }
-        } catch {
-            config = nil
-            var unauthorized = false
-            if case BoardError.unauthorized = error { unauthorized = true }
-            if report || unauthorized { say(error) }
-        }
+    private var changed: Bool {
+        guard let c = store.config else { return false }
+        return ssid1 != c.ssid1 || ssid2 != c.ssid2 || !pass1.isEmpty || !pass2.isEmpty
     }
 
-    private func setLed(_ on: Bool) async {
-        guard let client = store.client else { return }
-        do {
-            try await client.post("/api/led", form: ["on": on ? "1" : "0"])
-            await store.refreshStats()
-        } catch {
-            say(error)
-            ledOn = !on
-        }
+    private func fill() {
+        guard !loaded, let c = store.config else { return }
+        ssid1 = c.ssid1
+        ssid2 = c.ssid2
+        loaded = true
     }
 
     private func saveNetworks() async {
         guard let client = store.client else { return }
-        working = true
-        defer { working = false }
+        save = .working("Saving…")
         var form = ["ssid": ssid1, "ssid2": ssid2]
         if !pass1.isEmpty { form["pass"] = pass1 }
         if !pass2.isEmpty { form["pass2"] = pass2 }
         do {
             let reply = try await client.post("/api/config", form: form, password: store.adminPassword)
-            say(reply)
             pass1 = ""
             pass2 = ""
+            save = .done(reply)
+            loaded = false
+            await store.loadConfig()
         } catch {
-            say(error)
+            save = .failed(error.localizedDescription)
         }
     }
+}
 
-    private func changeAdmin() async {
+// MARK: - Board
+
+private struct BoardPage: View {
+    @Environment(BoardStore.self) private var store
+    @State private var ledOn = true
+    @State private var led: ActionState = .idle
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Status LED", isOn: $ledOn)
+                    .onChange(of: ledOn) { _, on in
+                        guard on != store.stats?.led else { return }
+                        Task { await setLed(on) }
+                    }
+                ActionStatus(state: led)
+            } footer: {
+                Text("Blue: no CAN traffic. Green: frames arriving. Red: CAN not running. Off stays dark, including at power-on.")
+            }
+            if let s = store.stats {
+                Section("Board") {
+                    LabeledContent("Firmware", value: s.version)
+                    LabeledContent("CAN", value: "\(s.state), \(s.bitrate / 1000)k \(s.mode)")
+                    LabeledContent("Uptime", value: formatUptime(s.uptimeS))
+                    LabeledContent("Own hotspot", value: s.apIp ?? "192.168.4.1")
+                    if let n = s.apClients { LabeledContent("Hotspot clients", value: "\(n)") }
+                    if let mac = s.mac { LabeledContent("MAC", value: mac) }
+                }
+            }
+        }
+        .navigationTitle("Status LED and info")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { if let on = store.stats?.led { ledOn = on } }
+    }
+
+    private func setLed(_ on: Bool) async {
         guard let client = store.client else { return }
-        working = true
-        defer { working = false }
+        led = .working(on ? "Turning on…" : "Turning off…")
         do {
-            try await client.post("/api/config", form: ["admin": newAdmin], password: store.adminPassword)
-            store.adminPassword = newAdmin
-            passwordField = newAdmin
-            newAdmin = ""
-            say("Admin password changed and saved on this iPhone.")
-            await loadConfig()
+            try await client.post("/api/led", form: ["on": on ? "1" : "0"])
+            await store.refreshStats()
+            led = .done(on ? "LED on" : "LED off")
         } catch {
-            say(error)
+            led = .failed(error.localizedDescription)
+            ledOn = !on
         }
-    }
-
-    private func say(_ text: String) {
-        message = text
-        failed = false
-    }
-
-    private func say(_ error: Error) {
-        message = error.localizedDescription
-        failed = true
     }
 }

@@ -8,7 +8,9 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.0.0"
+    # App version: bump MARKETING_VERSION for every release (tag app-<version> must match).
+    # The build number is set by CI to the workflow run number; "1" is for local builds.
+    MARKETING_VERSION: "1.1.0"
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: ""
 targets:

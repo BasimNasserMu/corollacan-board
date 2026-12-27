@@ -49,6 +49,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
             build > build.log 2>&1 || status=$?
           grep -E "error:|warning: .*CorollaCAN/|BUILD (SUCCEEDED|FAILED)" build.log || true
           # Fail on a compile error even if a partial .app folder was produced.
@@ -61,10 +62,15 @@ jobs:
           cp -R build/Release-iphoneos/CorollaCAN.app Payload/
           zip -qry CorollaCAN-unsigned.ipa Payload
           ls -lh CorollaCAN-unsigned.ipa
+          v=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Payload/CorollaCAN.app/Info.plist)
+          b=$(/usr/libexec/PlistBuddy -c "Print CFBundleVersion" Payload/CorollaCAN.app/Info.plist)
+          echo "Built CorollaCAN $v ($b)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "APP_VERSION=$v" >> "$GITHUB_ENV"
+          echo "APP_BUILD=$b" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: CorollaCAN-unsigned-ipa
+          name: CorollaCAN-${{ env.APP_VERSION }}-build${{ env.APP_BUILD }}-unsigned-ipa
           path: ios/CorollaCAN-unsigned.ipa
           if-no-files-found: error
 

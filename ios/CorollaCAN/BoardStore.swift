@@ -25,7 +25,48 @@ final class BoardStore {
     }
 
     var adminPassword: String = Keychain.adminPassword() ?? "" {
-        didSet { Keychain.setAdminPassword(adminPassword) }
+        didSet {
+            Keychain.setAdminPassword(adminPassword)
+            if adminPassword != oldValue { passwordCheck = .unknown }
+        }
+    }
+
+    /// Whether the saved admin password works on the board (checked with GET /api/config).
+    enum PasswordCheck: Equatable {
+        case unknown
+        case checking
+        case ok
+        case wrong
+        case failed(String)
+    }
+
+    private(set) var passwordCheck: PasswordCheck = .unknown
+    /// The board's settings, loaded with the admin password (nil until it worked).
+    private(set) var config: BoardConfig?
+
+    /// Loads /api/config with the saved password; that is also the password test.
+    func loadConfig() async {
+        guard let client else {
+            config = nil
+            passwordCheck = .unknown
+            return
+        }
+        guard !adminPassword.isEmpty else {
+            config = nil
+            passwordCheck = .unknown
+            return
+        }
+        passwordCheck = .checking
+        do {
+            config = try await client.get("/api/config", as: BoardConfig.self, password: adminPassword)
+            passwordCheck = .ok
+        } catch BoardError.unauthorized {
+            config = nil
+            passwordCheck = .wrong
+        } catch {
+            config = nil
+            passwordCheck = .failed(error.localizedDescription)
+        }
     }
 
     /// Pauses polling (e.g. while firmware uploads, so the board only does one thing).
@@ -73,6 +114,7 @@ final class BoardStore {
         client = nil
         stats = nil
         car = nil
+        config = nil
         failures = 0
         link = .searching
     }
