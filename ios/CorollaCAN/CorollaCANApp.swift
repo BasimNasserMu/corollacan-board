@@ -5,6 +5,14 @@ struct CorollaCANApp: App {
     @State private var store = BoardStore()
     @Environment(\.scenePhase) private var scenePhase
 
+    init() {
+        // "On My iPhone > CorollaCAN" in Files; a Firmware folder keeps it from being empty
+        // (Files can hide app folders with nothing in them) and is where .bin files go.
+        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            try? FileManager.default.createDirectory(at: docs.appendingPathComponent("Firmware"), withIntermediateDirectories: true)
+        }
+    }
+
     var body: some Scene {
         WindowGroup {
             TabView {
