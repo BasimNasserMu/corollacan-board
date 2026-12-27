@@ -5,10 +5,23 @@ import SwiftUI
 
 struct SettingsView: View {
     @Environment(BoardStore.self) private var store
+    @Environment(AppUpdater.self) private var updater
 
     var body: some View {
         NavigationStack {
             List {
+                if updater.updateAvailable {
+                    Section {
+                        NavigationLink {
+                            AppUpdatePage()
+                        } label: {
+                            SettingsRow("Update to \(updater.latestVersion ?? "")", "arrow.down.app.fill", .red) {
+                                Text("Tap to install").foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+
                 Section {
                     NavigationLink {
                         ConnectionPage()
@@ -46,6 +59,11 @@ struct SettingsView: View {
 
                 Section("About") {
                     LabeledContent("App version", value: appVersion)
+                    NavigationLink {
+                        AppUpdatePage()
+                    } label: {
+                        LabeledContent("App updates", value: updater.updateAvailable ? "\(updater.latestVersion ?? "") available" : "")
+                    }
                     if let v = store.stats?.version { LabeledContent("Board firmware", value: v) }
                     Link("Releases on GitHub", destination: FirmwareSource.releasesPage)
                     if let client = store.client {

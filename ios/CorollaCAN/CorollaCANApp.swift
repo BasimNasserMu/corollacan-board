@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct CorollaCANApp: App {
     @State private var store = BoardStore()
+    @State private var updater = AppUpdater()
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
@@ -22,13 +23,20 @@ struct CorollaCANApp: App {
                     .tabItem { Label("Firmware", systemImage: "arrow.down.circle") }
                 SettingsView()
                     .tabItem { Label("Settings", systemImage: "gearshape") }
+                    .badge(updater.updateAvailable ? 1 : 0)
             }
             .environment(store)
+            .environment(updater)
             .preferredColorScheme(.dark)
             .tint(.orange)
             .onAppear { store.start() }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { store.start() } else if phase == .background { store.stop() }
+                if phase == .active {
+                    store.start()
+                    Task { await updater.check() }
+                } else if phase == .background {
+                    store.stop()
+                }
             }
         }
     }

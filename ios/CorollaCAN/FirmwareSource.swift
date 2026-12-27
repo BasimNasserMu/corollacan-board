@@ -45,20 +45,40 @@ enum FirmwareSource {
         tag.hasPrefix("fw-") ? String(tag.dropFirst(3)) : tag
     }
 
-    /// The newest non-draft, non-prerelease firmware release.
-    static func latest() async throws -> GitHubRelease {
-        var r = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=30")!)
+    /// All releases of the repo (firmware "fw-*" and app "app-*").
+    static func releases() async throws -> [GitHubRelease] {
+        var r = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=50")!)
         r.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         r.cachePolicy = .reloadIgnoringLocalCacheData
         let (data, response) = try await URLSession.shared.data(for: r)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             throw BoardError.http(http.statusCode, "GitHub answered HTTP \(http.statusCode).")
         }
-        let releases = try decoder.decode([GitHubRelease].self, from: data)
-        let firmware = releases.filter { !$0.draft && !$0.prerelease && $0.tagName.hasPrefix("fw-") }
-        guard let newest = firmware.max(by: { Version.isNewer(version(ofTag: $1.tagName), than: version(ofTag: $0.tagName)) })
-        else { throw Failure.noRelease }
-        return newest
+        return try decoder.decode([GitHubRelease].self, from: data)
+    }
+
+    /// The newest published (not draft, not prerelease) release whose tag starts with `prefix`.
+    static func newest(_ prefix: String, in releases: [GitHubRelease]) -> GitHubRelease? {
+        releases
+            .filter { !$0.draft && !$0.prerelease && $0.tagName.hasPrefix(prefix) }
+            .max { Version.isNewer(String($1.tagName.dropFirst(prefix.count)), than: String($0.tagName.dropFirst(prefix.count))) }
+    }
+
+    /// The newest firmware release.
+    static func latest() async throws -> GitHubRelease {
+        guard let r = newest("fw-", in: try await releases()) else { throw Failure.noRelease }
+        return r
+    }
+
+    /// The SHA-256 listed for `name` in a SHA256SUMS.txt ("<hex>  <name>" lines).
+    static func listedSha256(_ sums: Data, for name: String) -> String? {
+        String(decoding: sums, as: UTF8.self)
+            .split(whereSeparator: \.isNewline)
+            .compactMap { line -> String? in
+                let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+                guard parts.count >= 2, parts.last?.trimmingCharacters(in: CharacterSet(charactersIn: "*")) == name else { return nil }
+                return parts[0].lowercased()
+            }.first
     }
 
     /// Downloads firmware.bin and checks it against SHA256SUMS.txt.
@@ -68,14 +88,7 @@ enum FirmwareSource {
         let (sumData, _) = try await URLSession.shared.data(from: sums.browserDownloadUrl)
         let (data, _) = try await URLSession.shared.data(from: bin.browserDownloadUrl)
         let digest = sha256(data)
-        let expected = String(decoding: sumData, as: UTF8.self)
-            .split(whereSeparator: \.isNewline)
-            .compactMap { line -> String? in
-                let parts = line.split(separator: " ", omittingEmptySubsequences: true)
-                guard parts.count >= 2, parts.last?.trimmingCharacters(in: CharacterSet(charactersIn: "*")) == "firmware.bin" else { return nil }
-                return parts[0].lowercased()
-            }.first
-        guard expected == digest else { throw Failure.checksum }
+        guard listedSha256(sumData, for: "firmware.bin") == digest else { throw Failure.checksum }
         try validate(data)
         return Image(version: version(ofTag: release.tagName), data: data, sha256: digest, origin: "\(release.tagName) from GitHub")
     }

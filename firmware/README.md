@@ -39,7 +39,7 @@ or USB flashing as the last resort.
 The built image is `.pio\build\tcan485\firmware.bin`. `/api/stats` shows the running slot (`partition`),
 its build time (`build`) and what `/rollback` would boot (`fw_other`).
 
-Releases: push a tag `fw-<version>` matching `FW_VERSION` in `src/main.cpp`. CI builds it and attaches
+Releases: bump `FW_VERSION` in `src/main.cpp` and push to `main`. CI publishes `fw-<version>` with
 `firmware.bin` and `SHA256SUMS.txt`, which the iOS app downloads, checks and installs.
 
 ## Pins (LilyGO schematic)

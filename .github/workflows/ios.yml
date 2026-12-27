@@ -1,12 +1,12 @@
 name: iOS app
 
-# Builds an unsigned .ipa (sideload with Sideloadly / AltStore). A tag app-<version>
-# (matching MARKETING_VERSION in ios/project.yml) publishes it as a release.
+# Builds an unsigned .ipa (sideloaded with Dokkan). A push to main whose MARKETING_VERSION
+# (ios/project.yml) has no release yet publishes release app-<version>; the app's
+# Settings > App update finds it there.
 on:
   push:
     branches: [main]
     paths: ["ios/**", ".github/workflows/ios.yml"]
-    tags: ["app-*"]
   pull_request:
     paths: ["ios/**"]
   workflow_dispatch:
@@ -81,15 +81,19 @@ jobs:
           path: ios/build.log
           if-no-files-found: ignore
 
-      - name: Release
-        if: startsWith(github.ref, 'refs/tags/app-')
+      - name: Release (when the version is new)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="${GITHUB_REF_NAME}"
-          version="${tag#app-}"
-          grep -q "MARKETING_VERSION: \"${version}\"" project.yml || {
-            echo "Tag $tag does not match MARKETING_VERSION in ios/project.yml"; exit 1; }
-          cp CorollaCAN-unsigned.ipa "CorollaCAN-${version}-unsigned.ipa"
-          gh release create "$tag" "CorollaCAN-${version}-unsigned.ipa" \
-            --title "iOS app ${version}" --generate-notes
+          tag="app-${APP_VERSION}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag already released; bump MARKETING_VERSION in ios/project.yml to publish a new one."
+            exit 0
+          fi
+          f="CorollaCAN-${APP_VERSION}-unsigned.ipa"
+          cp CorollaCAN-unsigned.ipa "$f"
+          shasum -a 256 "$f" > SHA256SUMS.txt
+          gh release create "$tag" "$f" SHA256SUMS.txt --target "$GITHUB_SHA" \
+            --title "iOS app ${APP_VERSION} (build ${APP_BUILD})" --generate-notes
+          echo "Published $tag" | tee -a "$GITHUB_STEP_SUMMARY"
