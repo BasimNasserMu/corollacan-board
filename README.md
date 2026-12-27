@@ -1,12 +1,12 @@
 # CorollaCAN board
 
 A listen-only CAN reader for a 2021 Toyota Corolla, built on a LilyGO T-CAN485 (ESP32), and the
-iOS app that manages it.
+iOS app, **BusTap**, that manages it.
 
 | Folder | What |
 |---|---|
 | [`firmware/`](firmware/) | PlatformIO firmware: TWAI listen-only at 500 kbit/s (never transmits), SLCAN over USB and TCP, Wi-Fi dashboard, settings, OTA update and rollback. See [firmware/README.md](firmware/README.md). |
-| [`ios/`](ios/) | SwiftUI app (iOS 17+): live dashboard, board settings (Wi-Fi networks, admin password, status LED), firmware update from GitHub releases or a `.bin` in Files, rollback and restart. |
+| [`ios/`](ios/) | BusTap, a SwiftUI app (iOS 17+): live dashboard, board settings (Wi-Fi networks, admin password, status LED), firmware update from GitHub releases or a `.bin` in Files, rollback and restart. |
 
 ## Builds
 

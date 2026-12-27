@@ -30,7 +30,7 @@ struct DashboardView: View {
                     NotConnectedView()
                 }
             }
-            .navigationTitle("CorollaCAN")
+            .navigationTitle("BusTap")
             .toolbar { ToolbarItem(placement: .topBarTrailing) { LinkBadge() } }
         }
     }

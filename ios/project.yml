@@ -10,7 +10,7 @@ settings:
     SWIFT_VERSION: "5.0"
     # App version: bump MARKETING_VERSION to publish a release (CI creates app-<version>).
     # The build number is set by CI to the workflow run number; "1" is for local builds.
-    MARKETING_VERSION: "1.4.0"
+    MARKETING_VERSION: "1.5.0"
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: ""
 targets:
@@ -29,7 +29,7 @@ targets:
     info:
       path: CorollaCAN/Info.plist
       properties:
-        CFBundleDisplayName: CorollaCAN
+        CFBundleDisplayName: BusTap
         CFBundleDevelopmentRegion: en
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
@@ -44,11 +44,11 @@ targets:
         # The board speaks plain HTTP on the local network (192.168.4.1, corollacan.local, hotspot IPs).
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
-        NSLocalNetworkUsageDescription: CorollaCAN talks to your LilyGO CAN board on the local Wi-Fi to show live car data, change its settings and update its firmware.
+        NSLocalNetworkUsageDescription: BusTap talks to your LilyGO CAN board on the local Wi-Fi to show live car data, change its settings and update its firmware.
         NSBonjourServices:
           - _http._tcp
           - _slcan._tcp
-        # Files app: the app's Documents folder shows as "On My iPhone > CorollaCAN", and it can
+        # Files app: the app's Documents folder shows as "On My iPhone > BusTap", and it can
         # be filled over USB (pymobiledevice3 apps push --documents com.corollacan.board ...).
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true

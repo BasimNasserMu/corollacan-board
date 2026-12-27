@@ -202,7 +202,7 @@ struct AppUpdatePage: View {
                         } label: {
                             Label("Open دكـان KD", systemImage: "arrow.up.forward.app").bold()
                         }
-                        Text("In دكـان KD, add an app and pick **\(file.lastPathComponent)**: it's the newest file under Recents, or in On My iPhone > CorollaCAN > Updates.")
+                        Text("In دكـان KD, add an app and pick **\(file.lastPathComponent)**: it's the newest file under Recents, or in On My iPhone > BusTap > Updates.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     default:
@@ -217,7 +217,7 @@ struct AppUpdatePage: View {
                 } header: {
                     Text("Update")
                 } footer: {
-                    Text("The download is kept in Files > On My iPhone > CorollaCAN > Updates.")
+                    Text("The download is kept in Files > On My iPhone > BusTap > Updates.")
                 }
             }
 
