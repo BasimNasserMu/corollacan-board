@@ -3,6 +3,12 @@ import Observation
 import SwiftUI
 
 /// Self-update for a sideloaded app: finds a newer "app-<version>" release on GitHub, downloads the
+/// unsigned .ipa, and (with the user's Dokkan group ID set) has Dokkan's server sign it, then opens
+/// the itms-services install link it returns: one tap, then iOS's own Install prompt.
+/// Dokkan's signing call (traced 2026-12-28): POST https://dokkankd.me/API/UsersSign.php?...&Group_id=<id>
+/// with multipart field "file" -> {"app":[{"url":"itms-services://...","status":"Ok"}]}.
+///
+/// Without a group ID it falls back to downloading the
 /// unsigned .ipa (checked against SHA256SUMS.txt) into Documents/Updates (Files > On My iPhone >
 /// CorollaCAN > Updates), then launches Dokkan. Dokkan ignores files handed to it from outside
 /// (share sheet or tapping in Files both just open its home screen), so the file is picked inside
@@ -14,8 +20,25 @@ final class AppUpdater {
         case idle
         case checking
         case downloading
+        case signing
+        case installing
         case ready(URL)
         case failed(String)
+    }
+
+    /// Dokkan group (subscription) ID, entered once by the user. It is what identifies the account to
+    /// Dokkan's signing server, so it stays on this iPhone (never in the public repo).
+    var dokkanGroup: String = UserDefaults.standard.string(forKey: "dokkanGroup") ?? "" {
+        didSet { UserDefaults.standard.set(dokkanGroup.trimmingCharacters(in: .whitespaces), forKey: "dokkanGroup") }
+    }
+
+    var canSignDirectly: Bool { !dokkanGroup.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    var busy: Bool {
+        switch phase {
+        case .checking, .downloading, .signing, .installing: return true
+        default: return false
+        }
     }
 
     private(set) var latest: GitHubRelease?
@@ -67,10 +90,70 @@ final class AppUpdater {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let file = dir.appendingPathComponent(ipa.name)
             try data.write(to: file)
-            phase = .ready(file)
+            if canSignDirectly {
+                phase = .signing
+                let link = try await DokkanSigner.sign(data, fileName: ipa.name, group: dokkanGroup.trimmingCharacters(in: .whitespaces))
+                phase = .installing
+                _ = await UIApplication.shared.open(link)
+                // iOS shows its Install prompt; installing replaces (and quits) this app.
+                phase = .ready(file)
+            } else {
+                phase = .ready(file)
+            }
         } catch {
             phase = .failed(error.localizedDescription)
         }
+    }
+}
+
+/// Dokkan's server-side signing call (the same request the Dokkan app makes).
+enum DokkanSigner {
+    private struct Reply: Decodable {
+        struct App: Decodable {
+            let url: String?
+            let status: String?
+        }
+
+        let app: [App]?
+    }
+
+    static func sign(_ ipa: Data, fileName: String, group: String) async throws -> URL {
+        var c = URLComponents(string: "https://dokkankd.me/API/UsersSign.php")!
+        c.queryItems = [
+            URLQueryItem(name: "app", value: "yes"),
+            URLQueryItem(name: "language", value: "ar"),
+            URLQueryItem(name: "url", value: "https://dokkankd.me"),
+            URLQueryItem(name: "ipa", value: "a"),
+            URLQueryItem(name: "Group_id", value: group),
+            URLQueryItem(name: "Bundle", value: ""),
+            URLQueryItem(name: "Name", value: ""),
+            URLQueryItem(name: "Version", value: ""),
+            URLQueryItem(name: "Risgn", value: "app_file"),
+            URLQueryItem(name: "profile", value: ""),
+        ]
+        let boundary = "corollacan-\(UUID().uuidString)"
+        var r = URLRequest(url: c.url!, timeoutInterval: 180)
+        r.httpMethod = "POST"
+        r.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        var body = Data()
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(fileName)\"\r\n".utf8))
+        body.append(Data("Content-Type: application/octet-stream\r\n\r\n".utf8))
+        body.append(ipa)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        let (data, response) = try await URLSession.shared.upload(for: r, from: body)
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            throw BoardError.http(http.statusCode, "Dokkan's server answered HTTP \(http.statusCode).")
+        }
+        guard let app = (try? JSONDecoder().decode(Reply.self, from: data))?.app?.first,
+              app.status?.lowercased() == "ok",
+              let s = app.url, let link = URL(string: s), link.scheme == "itms-services"
+        else {
+            let text = String(decoding: data.prefix(300), as: UTF8.self)
+            throw BoardError.http(0, "Dokkan didn't sign it. Check the group ID. Reply: \(text)")
+        }
+        return link
     }
 }
 
@@ -87,7 +170,7 @@ struct AppUpdatePage: View {
                     LabeledContent("Published", value: date.formatted(date: .abbreviated, time: .shortened))
                 }
                 Button("Check again") { Task { await updater.check(force: true) } }
-                    .disabled(updater.phase == .checking || updater.phase == .downloading)
+                    .disabled(updater.busy)
                 if updater.phase == .checking {
                     HStack { ProgressView(); Text("Checking GitHub…").foregroundStyle(.secondary) }
                 } else if updater.latest != nil, !updater.updateAvailable {
@@ -105,6 +188,14 @@ struct AppUpdatePage: View {
                     switch updater.phase {
                     case .downloading:
                         HStack { ProgressView(); Text("Downloading…").foregroundStyle(.secondary) }
+                    case .signing:
+                        HStack { ProgressView(); Text("Signing with Dokkan…").foregroundStyle(.secondary) }
+                    case .installing:
+                        HStack { ProgressView(); Text("Opening the installer…").foregroundStyle(.secondary) }
+                    case .ready where updater.canSignDirectly:
+                        Text("Tap **Install** in the iOS prompt. If it didn't appear, try again.")
+                            .font(.footnote)
+                        Button("Update now again") { Task { await updater.download() } }
                     case let .ready(file):
                         Button {
                             openDokkan()
@@ -115,8 +206,13 @@ struct AppUpdatePage: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     default:
-                        Button("Download \(updater.latestVersion ?? "")") { Task { await updater.download() } }
-                            .bold()
+                        if updater.canSignDirectly {
+                            Button("Update now to \(updater.latestVersion ?? "")") { Task { await updater.download() } }
+                                .bold()
+                        } else {
+                            Button("Download \(updater.latestVersion ?? "")") { Task { await updater.download() } }
+                                .bold()
+                        }
                     }
                 } header: {
                     Text("Update")
@@ -124,6 +220,8 @@ struct AppUpdatePage: View {
                     Text("The download is kept in Files > On My iPhone > CorollaCAN > Updates.")
                 }
             }
+
+            DokkanSection()
 
             if case let .failed(why) = updater.phase {
                 Section {
@@ -140,5 +238,28 @@ struct AppUpdatePage: View {
     private func openDokkan() {
         guard let url = URL(string: "emad.seipa.app://") else { return }
         UIApplication.shared.open(url)
+    }
+}
+
+/// The Dokkan group ID field (App update page).
+private struct DokkanSection: View {
+    @Environment(AppUpdater.self) private var updater
+    @State private var group = ""
+
+    var body: some View {
+        Section {
+            TextField("Group ID (numbers)", text: $group)
+                .keyboardType(.numberPad)
+                .onSubmit { updater.dokkanGroup = group }
+            Button("Save") { updater.dokkanGroup = group }
+                .disabled(group == updater.dokkanGroup)
+        } header: {
+            Text("One-tap install with دكـان KD")
+        } footer: {
+            Text(updater.canSignDirectly
+                 ? "Set. Update now downloads the new version, has Dokkan's server sign it for your subscription, and opens iOS's Install prompt."
+                 : "Optional. With your Dokkan group ID, Update now signs and installs in one tap. Without it, the update is downloaded and you pick it inside Dokkan.")
+        }
+        .onAppear { group = updater.dokkanGroup }
     }
 }
