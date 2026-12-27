@@ -26,31 +26,58 @@ struct CorollaCANApp: App {
     }
 }
 
-/// The connection pill shown at the top of every tab.
+/// The connection status in the top-right toolbar: one coloured symbol inside the system's own
+/// toolbar button (no capsule of our own, iOS already draws one). Tap for the address and Reconnect.
 struct LinkBadge: View {
     @Environment(BoardStore.self) private var store
 
     var body: some View {
-        HStack(spacing: 6) {
-            Circle().fill(color).frame(width: 8, height: 8)
-            Text(text).font(.footnote.weight(.medium)).lineLimit(1)
+        Menu {
+            Section(store.linkText) {
+                Button("Reconnect", systemImage: "arrow.clockwise") { store.reconnect() }
+            }
+        } label: {
+            Image(systemName: store.linkSymbol)
+                .symbolRenderingMode(.monochrome)
+                .foregroundStyle(store.linkColor)
+                .accessibilityLabel(store.linkText)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(.thinMaterial, in: Capsule())
+        .tint(store.linkColor)
     }
+}
 
-    private var color: Color {
-        switch store.link {
+/// The same status as a plain line (dot + text), for inside lists.
+struct LinkStatusText: View {
+    @Environment(BoardStore.self) private var store
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle().fill(store.linkColor).frame(width: 8, height: 8)
+            Text(store.linkText).lineLimit(1)
+        }
+    }
+}
+
+extension BoardStore {
+    var linkColor: Color {
+        switch link {
         case .connected: return .green
         case .searching: return .yellow
         case .offline: return .red
         }
     }
 
-    private var text: String {
-        switch store.link {
-        case let .connected(host): return host
+    var linkSymbol: String {
+        switch link {
+        case .connected: return "antenna.radiowaves.left.and.right"
+        case .searching: return "antenna.radiowaves.left.and.right"
+        case .offline: return "antenna.radiowaves.left.and.right.slash"
+        }
+    }
+
+    var linkText: String {
+        switch link {
+        case let .connected(host): return "Connected · \(host)"
         case .searching: return "Looking for the board…"
         case .offline: return "Board not found"
         }

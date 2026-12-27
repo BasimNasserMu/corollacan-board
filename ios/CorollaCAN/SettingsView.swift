@@ -50,7 +50,7 @@ struct SettingsView: View {
 
     private var connectionSection: some View {
         Section {
-            LabeledContent("Status") { LinkBadge() }
+            LabeledContent("Status") { LinkStatusText() }
             TextField("Address (optional), e.g. 192.168.4.42", text: $hostField)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
