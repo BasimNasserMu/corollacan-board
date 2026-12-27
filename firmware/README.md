@@ -24,10 +24,10 @@ Use a USB-A to USB-C cable. With C-to-C the board only powers up in one plug ori
 | Setup | `/setup`, admin login: two Wi-Fi networks (phone hotspot and home), admin password |
 | Firmware update | `curl -u admin:PASS -F firmware=@firmware.bin http://corollacan.local/update` |
 | Back to the previous firmware | `curl -u admin:PASS -X POST http://corollacan.local/rollback` |
-| Settings as JSON (iOS app) | `GET /api/config` (no passwords) and `POST /api/config` with form fields `ssid`/`pass`, `ssid2`/`pass2`, `admin`, `led`, `ap` (`always`/`auto`). Only the fields sent change. Admin login. |
+| Settings as JSON (iOS app) | `GET /api/config` (no passwords) and `POST /api/config` with form fields `ssid`/`pass`, `ssid2`/`pass2`, `admin`, `led`, `ap` (`always`/`auto`/`off`). Only the fields sent change. Admin login. |
 | Restart | `curl -u admin:PASS -X POST http://corollacan.local/api/reboot` |
 | Status LED on/off | `/setup` checkbox, or `curl -X POST "http://corollacan.local/api/led?on=0"` (`on=1` back on, GET reads it). Saved across reboots, no login needed. |
-| Board hotspot | `always` (default) or `auto`: off while the board is on one of your Wi-Fi networks for 30 s and nobody is on the hotspot; back after 30 s without Wi-Fi, and always for the first 60 s after power-up. Set on `/setup`, `POST /api/config ap=auto`, or `!ap=auto` over USB. Switching to auto over the hotspot must be confirmed within 2 min by a logged-in request over Wi-Fi (`POST /api/ap/confirm` at the board's Wi-Fi IP), else it goes back to always. Recovery: hold BOOT 5 s (LED blinks white 3 times) or send `!ap=always` over USB; `!ap` reports the state. |
+| Board hotspot | `always` (default), `off` (no hotspot at all, not even at power-up; only accepted while the board is on Wi-Fi), or `auto`: off while the board is on one of your Wi-Fi networks for 30 s and nobody is on the hotspot; back after 30 s without Wi-Fi, and always for the first 60 s after power-up. Set on `/setup`, `POST /api/config ap=auto|off`, or `!ap=auto` / `!ap=off` over USB. Switching to auto or off over the hotspot must be confirmed within 2 min by a logged-in request over Wi-Fi (`POST /api/ap/confirm` at the board's Wi-Fi IP), else it goes back to always. Recovery: hold BOOT 5 s (LED blinks white 3 times) or send `!ap=always` over USB; `!ap` reports the state. |
 | LiteDash local bridge (on the head unit) | `127.0.0.1:35001`, the same SLCAN lines LiteDash gets over USB (read-only) |
 
 The admin password is `corolla2021` until you change it on `/setup`.

@@ -12,7 +12,7 @@ struct BoardStats: Decodable, Equatable, Sendable {
         let rssi: Int?
     }
 
-    /// The board's own hotspot: "always" on, or "auto" (off while the board is on a Wi-Fi network).
+    /// The board's own hotspot: "always" on, "auto" (off while the board is on a Wi-Fi network) or "off" (fw 1.5+).
     struct Hotspot: Decodable, Equatable, Sendable {
         let mode: String
         let on: Bool

@@ -96,8 +96,11 @@ struct SettingsView: View {
 
     private var hotspotSummary: String {
         guard let ap = store.stats?.ap else { return "" }
-        if !ap.isAuto { return "Always on" }
-        return ap.on ? "Auto, on now" : "Auto, off now"
+        switch ap.mode {
+        case "auto": return ap.on ? "Auto, on now" : "Auto, off now"
+        case "off": return "Off"
+        default: return "Always on"
+        }
     }
 
     private var wifiSummary: String {
@@ -414,29 +417,32 @@ private struct WifiPage: View {
 
 private struct HotspotPage: View {
     @Environment(BoardStore.self) private var store
-    @State private var auto = false
+    /// "always" | "auto" | "off"
+    @State private var mode = "always"
     @State private var action: ActionState = .idle
+    @State private var confirmOff = false
 
     var body: some View {
         Form {
             if let ap = store.stats?.ap {
                 Section {
-                    Picker("Hotspot", selection: $auto) {
-                        Text("Always on").tag(false)
-                        Text("Auto").tag(true)
+                    Picker("Hotspot", selection: $mode) {
+                        Text("Always on").tag("always")
+                        Text("Auto").tag("auto")
+                        Text("Off").tag("off")
                     }
                     .pickerStyle(.segmented)
                     .disabled(store.passwordCheck != .ok || action.isWorking)
-                    .onChange(of: auto) { _, on in
-                        guard on != ap.isAuto, !action.isWorking else { return }
-                        Task { await apply(on) }
+                    .onChange(of: mode) { _, m in
+                        guard m != store.stats?.ap?.mode, !action.isWorking else { return }
+                        if m == "off" { confirmOff = true } else { Task { await apply(m) } }
                     }
                     ActionStatus(state: action)
                     if store.passwordCheck != .ok {
                         NavigationLink("Enter the admin password first") { PasswordPage() }
                     }
                 } footer: {
-                    Text("Auto turns the CorollaCAN hotspot off while the board is on one of your Wi-Fi networks, and back on when it isn't.")
+                    Text(footer)
                 }
 
                 Section("Now") {
@@ -454,12 +460,15 @@ private struct HotspotPage: View {
                 }
 
                 Section {
-                    Label("The hotspot is on for 60 s after every power-up.", systemImage: "power")
-                    Label("In Auto it returns 30 s after the board loses Wi-Fi.", systemImage: "wifi.exclamationmark")
-                    Label("It stays on while a device is connected to it.", systemImage: "iphone")
+                    if ap.mode != "off" {
+                        Label("Auto: the hotspot is on for 60 s after every power-up.", systemImage: "power")
+                        Label("Auto: it returns 30 s after the board loses Wi-Fi.", systemImage: "wifi.exclamationmark")
+                        Label("Auto: it stays on while a device is connected to it.", systemImage: "iphone")
+                    }
                     Label("Hold the board's BOOT button 5 s: back to Always on (LED blinks white 3 times).", systemImage: "hand.tap")
+                    Label("Or over the USB cable, send !ap=always.", systemImage: "cable.connector")
                 } header: {
-                    Text("You can't get locked out")
+                    Text("Getting the hotspot back")
                 }
             } else {
                 Section {
@@ -470,13 +479,28 @@ private struct HotspotPage: View {
         }
         .navigationTitle("Board hotspot")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { auto = store.stats?.ap?.isAuto ?? false }
+        .onAppear { mode = store.stats?.ap?.mode ?? "always" }
+        .alert("Turn the hotspot off?", isPresented: $confirmOff) {
+            Button("Turn off", role: .destructive) { Task { await apply("off") } }
+            Button("Cancel", role: .cancel) { mode = store.stats?.ap?.mode ?? "always" }
+        } message: {
+            Text("It stays off even after power-up or if the board loses Wi-Fi. If the board can't join your Wi-Fi, the only way back in is holding its BOOT button for 5 s (or the USB cable).")
+        }
     }
 
-    private func apply(_ on: Bool) async {
+    private var footer: String {
+        switch mode {
+        case "auto": return "Auto turns the CorollaCAN hotspot off while the board is on one of your Wi-Fi networks, and back on when it isn't."
+        case "off": return "Off: no CorollaCAN hotspot at all. The board is reached only over your Wi-Fi."
+        default: return "The board always runs its own CorollaCAN hotspot, plus your Wi-Fi if one is set."
+        }
+    }
+
+    private func apply(_ m: String) async {
         guard let client = store.client else { return }
         let password = store.adminPassword
-        if !on {
+        let previous = store.stats?.ap?.mode ?? "always"
+        if m == "always" {
             action = .working("Turning the hotspot back on…")
             do {
                 try await client.post("/api/config", form: ["ap": "always"], password: password)
@@ -484,26 +508,34 @@ private struct HotspotPage: View {
                 action = .done("Hotspot always on.")
             } catch {
                 action = .failed(error.localizedDescription)
-                auto = true
+                mode = previous
             }
             return
         }
         guard let w = store.stats?.wifiClient, w.connected, let ip = w.ip else {
-            action = .failed("The board isn't on any Wi-Fi network, so Auto would never turn the hotspot off. Add one under Wi-Fi networks first.")
-            auto = false
+            action = .failed("The board isn't on any Wi-Fi network, so the hotspot is its only way in. Add one under Wi-Fi networks first.")
+            mode = previous
             return
         }
-        action = .working("Switching to Auto…")
+        let name = m == "off" ? "Off" : "Auto"
+        action = .working("Switching to \(name)…")
         do {
-            try await client.post("/api/config", form: ["ap": "auto"], password: password)
+            try await client.post("/api/config", form: ["ap": m], password: password)
+        } catch {
+            action = .failed(error.localizedDescription)
+            mode = previous
+            return
+        }
+        do {
             // Prove the board answers over its Wi-Fi link before its hotspot goes away: a
-            // logged-in request that arrives there confirms Auto (else the board undoes it in 2 min).
+            // logged-in request that arrives there confirms it (else the board undoes it in 2 min).
             action = .working("Checking the board answers over \(w.ssid ?? "Wi-Fi")…")
-            let sta = BoardClient(host: ip)
-            try await sta.post("/api/ap/confirm", password: password, timeout: 5)
+            try await BoardClient(host: ip).post("/api/ap/confirm", password: password, timeout: 5)
             store.use(host: ip)
             await store.refreshStats()
-            action = .done("Auto on. The app now talks to the board over \(w.ssid ?? "Wi-Fi"); the hotspot turns off in about 30 s.")
+            action = .done(m == "off"
+                ? "Hotspot off. The app now talks to the board over \(w.ssid ?? "Wi-Fi")."
+                : "Auto on. The app now talks to the board over \(w.ssid ?? "Wi-Fi"); the hotspot turns off in about 30 s.")
         } catch {
             await store.refreshStats()
             action = .failed("Couldn't reach the board over \(w.ssid ?? "its Wi-Fi") from this iPhone (\(error.localizedDescription)). Join that network on the iPhone, or the board goes back to Always on in 2 min.")

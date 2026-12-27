@@ -41,9 +41,9 @@ static const char *HOSTNAME = "corollacan";        // corollacan.local
 static const uint16_t TCP_PORT = 3333;
 static const int TCP_MAX = 3;
 static const uint32_t SERIAL_BAUD = 921600;
-static const char *FW_VERSION = "tcan485-lo 1.4";
+static const char *FW_VERSION = "tcan485-lo 1.5";
 
-static Preferences PREFS;  // NVS namespace "cfg": sta_ssid, sta_pass, sta2_ssid, sta2_pass, admin, led, ap_auto
+static Preferences PREFS;  // NVS namespace "cfg": sta_ssid, sta_pass, sta2_ssid, sta2_pass, admin, led, ap_mode (ap_auto: 1.4)
 static void led_set(bool on);
 static bool LED_ON = true;  // the status LED can be switched off (saved; /setup or POST /api/led?on=0)
 static String STA_SSID, STA_PASS, STA2_SSID, STA2_PASS, ADMIN_PASS;
@@ -673,14 +673,16 @@ static void sta_watch() {
   sta_begin(has0 && has1 ? 1 - STA_TRY : (has0 ? 0 : 1));
 }
 
-// ---- board hotspot (AP): "always on", or "auto" = off while the board is on your Wi-Fi --------
-// Lock-out guards: AP on for the first 60 s after every boot; in auto it comes back after 30 s
-// without a Wi-Fi connection, and stays on while any device is connected to it. Switching to
-// auto must be confirmed within 2 min by a logged-in request that arrives over the Wi-Fi network
-// (proving the board is reachable without its hotspot), else it goes back to always on.
-// Recovery without Wi-Fi: hold BOOT 5 s, or send "!ap=always" on USB.
+// ---- board hotspot (AP): "always" on, "auto" = off while the board is on your Wi-Fi, or "off" --
+// Auto's lock-out guards: AP on for the first 60 s after every boot, back after 30 s without a
+// Wi-Fi connection, and on while any device is connected to it. Off has none of those: it never
+// comes on by itself, so it is only accepted while the board is on Wi-Fi.
+// Switching to auto or off must be confirmed within 2 min by a logged-in request that arrives
+// over the Wi-Fi network (proving the board is reachable without its hotspot), else it goes back
+// to always on. Recovery without Wi-Fi: hold BOOT 5 s, or send "!ap=always" on USB.
 static const uint32_t AP_BOOT_GRACE = 60000, AP_OFF_AFTER = 30000, AP_BACK_AFTER = 30000, AP_CONFIRM = 120000;
-static bool AP_AUTO = false;   // saved setting
+enum ApMode : uint8_t { AP_ALWAYS = 0, AP_AUTO = 1, AP_OFF = 2 };
+static uint8_t AP_MODE = AP_ALWAYS;  // saved setting
 static bool AP_UP = true;      // hotspot running right now
 static uint32_t AP_PENDING = 0;  // millis() when auto was chosen and is not confirmed yet (0 = none)
 static uint32_t STA_UP_SINCE = 0, STA_DOWN_SINCE = 0;
@@ -692,11 +694,18 @@ static void ap_up(bool on) {
   else WiFi.softAPdisconnect(true);               // STA only
 }
 
-static void ap_set_auto(bool on, bool confirm_needed) {
-  AP_AUTO = on;
-  AP_PENDING = on && confirm_needed ? (millis() ? millis() : 1) : 0;
-  PREFS.putBool("ap_auto", on);
-  if (!on) ap_up(true);
+static const char *ap_mode_name(uint8_t m) { return m == AP_AUTO ? "auto" : m == AP_OFF ? "off" : "always"; }
+
+// "always" | "auto" | "off" -> mode; -1 if not one of them
+static int ap_mode_parse(const String &s) {
+  return s == "always" ? AP_ALWAYS : s == "auto" ? AP_AUTO : s == "off" ? AP_OFF : -1;
+}
+
+static void ap_set_mode(uint8_t m, bool confirm_needed) {
+  AP_MODE = m;
+  AP_PENDING = m != AP_ALWAYS && confirm_needed ? (millis() ? millis() : 1) : 0;
+  PREFS.putUChar("ap_mode", m);
+  if (m == AP_ALWAYS) ap_up(true);
 }
 
 // true if the current web request came in over the Wi-Fi client link (not the hotspot)
@@ -718,9 +727,10 @@ static void ap_watch() {
     if (!STA_DOWN_SINCE) STA_DOWN_SINCE = now ? now : 1;
     STA_UP_SINCE = 0;
   }
-  if (AP_PENDING && now - AP_PENDING > AP_CONFIRM) ap_set_auto(false, false);  // never confirmed: undo
+  if (AP_PENDING && now - AP_PENDING > AP_CONFIRM) ap_set_mode(AP_ALWAYS, false);  // never confirmed: undo
   bool want = true;
-  if (AP_AUTO && !AP_PENDING && now > AP_BOOT_GRACE) {
+  if (AP_MODE == AP_OFF && !AP_PENDING) want = false;
+  else if (AP_MODE == AP_AUTO && !AP_PENDING && now > AP_BOOT_GRACE) {
     if (AP_UP) want = !(conn && now - STA_UP_SINCE >= AP_OFF_AFTER && WiFi.softAPgetStationNum() == 0);
     else want = !conn && now - STA_DOWN_SINCE >= AP_BACK_AFTER;
   }
@@ -737,7 +747,7 @@ static void boot_button_watch() {
   if (!down_since) down_since = now ? now : 1;
   if (now - down_since < 5000 || down_since == 1) return;
   down_since = 1;  // fire once per press
-  ap_set_auto(false, false);
+  ap_set_mode(AP_ALWAYS, false);
   for (int i = 0; i < 3; i++) {  // white blinks, even with the LED switched off
     neopixelWrite(PIN_LED, 20, 20, 20);
     delay(150);
@@ -747,7 +757,7 @@ static void boot_button_watch() {
 }
 
 static void ap_stats(JsonObject o) {
-  o["mode"] = AP_AUTO ? "auto" : "always";
+  o["mode"] = ap_mode_name(AP_MODE);
   o["on"] = AP_UP;
   if (AP_PENDING) o["confirm_s"] = (AP_CONFIRM - (millis() - AP_PENDING)) / 1000;
   else o["confirm_s"] = nullptr;
@@ -756,10 +766,14 @@ static void ap_stats(JsonObject o) {
 
 static bool ap_serial(const char *arg, Print &out) {
   String a(arg);
-  if (a == "ap=always") ap_set_auto(false, false);
-  else if (a == "ap=auto") ap_set_auto(true, false);  // set by cable: no Wi-Fi confirm needed
-  else if (a != "ap") return false;
-  out.printf("ap mode=%s on=%d\r", AP_AUTO ? "auto" : "always", AP_UP ? 1 : 0);
+  if (a.startsWith("ap=")) {
+    int m = ap_mode_parse(a.substring(3));
+    if (m < 0) return false;
+    ap_set_mode(m, false);  // set by cable: no Wi-Fi confirm needed
+  } else if (a != "ap") {
+    return false;
+  }
+  out.printf("ap mode=%s on=%d\r", ap_mode_name(AP_MODE), AP_UP ? 1 : 0);
   return true;
 }
 
@@ -786,10 +800,16 @@ static void page_setup() {
         PREFS.putString("admin", ADMIN_PASS);
       }
       led_set(web.hasArg("led"));
-      bool want_auto = web.arg("ap") == "auto";
-      if (want_auto != AP_AUTO) ap_set_auto(want_auto, !via_sta());
+      int m = ap_mode_parse(web.arg("ap"));
+      String apmsg;
+      if (m == AP_OFF && !WiFi.isConnected()) apmsg = " Hotspot NOT turned off: the board isn't on Wi-Fi.";
+      else if (m >= 0 && m != AP_MODE) {
+        bool sta = via_sta();
+        ap_set_mode(m, !sta);
+        if (m != AP_ALWAYS && !sta) apmsg = " Open this page over your Wi-Fi within 2 min to confirm the hotspot setting.";
+      }
       sta_connect();
-      msg = (STA_SSID.length() || STA2_SSID.length()) ? String("Saved. Joining ...") : String("Saved. Wi-Fi client off.");
+      msg = ((STA_SSID.length() || STA2_SSID.length()) ? String("Saved. Joining ...") : String("Saved. Wi-Fi client off.")) + apmsg;
     }
   }
   String p =
@@ -808,9 +828,11 @@ static void page_setup() {
        "used for this page and firmware updates)</small><input name=admin type=password></label>"
        "<label><input type=checkbox name=led style='width:auto'" + String(LED_ON ? " checked" : "") +
        "> Status LED on</label><br><br><label>Board hotspot<select name=ap style='width:100%;padding:8px;margin:4px 0 12px'>"
-       "<option value=always" + String(AP_AUTO ? "" : " selected") + ">Always on</option><option value=auto" +
-       String(AP_AUTO ? " selected" : "") + ">Auto: off while on your Wi-Fi</option></select></label>"
-       "<small>Comes back after 30 s without Wi-Fi and for 60 s after every start. Hold BOOT 5 s to force it on.</small>"
+       "<option value=always" + String(AP_MODE == AP_ALWAYS ? " selected" : "") + ">Always on</option><option value=auto" +
+       String(AP_MODE == AP_AUTO ? " selected" : "") + ">Auto: off while on your Wi-Fi</option><option value=off" +
+       String(AP_MODE == AP_OFF ? " selected" : "") + ">Off</option></select></label>"
+       "<small>Auto comes back after 30 s without Wi-Fi and for 60 s after every start. Off never comes back "
+       "by itself. Hold BOOT 5 s to force it on.</small>"
        "<br><br><button>Save</button></form><p><small>" + String(FW_VERSION) + " &middot; " +
        html_escape(esp_ota_get_running_partition()->label) + "</small></p>";
   web.sendHeader("Cache-Control", "no-store");
@@ -896,7 +918,7 @@ static void api_config_get() {
   d["hostname"] = HOSTNAME;
   d["ap_ssid"] = AP_SSID;
   d["admin_default"] = ADMIN_PASS == ADMIN_DEFAULT;
-  d["ap_mode"] = AP_AUTO ? "auto" : "always";
+  d["ap_mode"] = ap_mode_name(AP_MODE);
   String out;
   serializeJson(d, out);
   send_json(out);
@@ -920,6 +942,15 @@ static void api_config_post() {
   if (!admin()) return;
   if (web.hasArg("admin") && web.arg("admin").length() < 8) {
     json_reply(400, false, "Admin password must be at least 8 characters. Nothing saved.");
+    return;
+  }
+  int ap_mode = web.hasArg("ap") ? ap_mode_parse(web.arg("ap")) : -2;
+  if (ap_mode == -1) {
+    json_reply(400, false, "ap must be always, auto or off. Nothing saved.");
+    return;
+  }
+  if (ap_mode == AP_OFF && !WiFi.isConnected()) {
+    json_reply(409, false, "The board isn't on any Wi-Fi network: turning its hotspot off would lock you out. Nothing saved.");
     return;
   }
   bool wifi = false;
@@ -947,19 +978,13 @@ static void api_config_post() {
     ADMIN_PASS = web.arg("admin");
     PREFS.putString("admin", ADMIN_PASS);
   }
-  if (web.hasArg("ap") && web.arg("ap") != "always" && web.arg("ap") != "auto") {
-    json_reply(400, false, "ap must be always or auto.");
-    return;
-  }
   if (web.hasArg("led")) led_set(web.arg("led") == "1");
   String note;
-  if (web.hasArg("ap")) {
-    bool want_auto = web.arg("ap") == "auto";
-    if (want_auto != AP_AUTO) {
-      bool sta = via_sta();
-      ap_set_auto(want_auto, !sta);
-      if (want_auto) note = sta ? " Hotspot: auto." : " Hotspot: auto, confirm over Wi-Fi within 2 min or it stays on.";
-    }
+  if (ap_mode >= 0 && ap_mode != AP_MODE) {
+    bool sta = via_sta();
+    ap_set_mode(ap_mode, !sta);
+    if (ap_mode != AP_ALWAYS)
+      note = String(" Hotspot: ") + ap_mode_name(ap_mode) + (sta ? "." : ", confirm over Wi-Fi within 2 min or it stays on.");
   }
   json_reply(200, true, (wifi ? "Saved. Rejoining Wi-Fi." : "Saved.") + note);
   // reply first: rejoining can drop the connection this request came in on
@@ -988,7 +1013,7 @@ static void web_setup() {
   web.on("/api/ap/confirm", HTTP_POST, [] {
     if (!admin()) return;
     if (AP_PENDING) json_reply(409, false, "This request came through the board's hotspot, not your Wi-Fi.");
-    else json_reply(200, true, AP_AUTO ? "Confirmed: hotspot on auto." : "Hotspot is always on.");
+    else json_reply(200, true, AP_MODE == AP_ALWAYS ? "Hotspot is always on." : String("Confirmed: hotspot ") + ap_mode_name(AP_MODE) + ".");
   });
   web.on("/", HTTP_GET, [] {
     web.sendHeader("Cache-Control", "no-store");
@@ -1066,7 +1091,8 @@ void setup() {
   STA2_SSID = PREFS.getString("sta2_ssid", "");
   STA2_PASS = PREFS.getString("sta2_pass", "");
   ADMIN_PASS = PREFS.getString("admin", ADMIN_DEFAULT);
-  AP_AUTO = PREFS.getBool("ap_auto", false);
+  AP_MODE = PREFS.getUChar("ap_mode", PREFS.getBool("ap_auto", false) ? AP_AUTO : AP_ALWAYS);
+  if (AP_MODE > AP_OFF) AP_MODE = AP_ALWAYS;
   pinMode(PIN_BOOT, INPUT_PULLUP);
 
   NET_RB = xRingbufferCreate(32768, RINGBUF_TYPE_BYTEBUF);
@@ -1075,8 +1101,13 @@ void setup() {
 
   WiFi.persistent(false);  // our own NVS keys hold the settings
   WiFi.setHostname(HOSTNAME);
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP(AP_SSID, AP_PASS, 6, 0, 4);
+  if (AP_MODE == AP_OFF) {  // off: no hotspot even at boot (BOOT 5 s / "!ap=always" bring it back)
+    WiFi.mode(WIFI_STA);
+    AP_UP = false;
+  } else {
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.softAP(AP_SSID, AP_PASS, 6, 0, 4);
+  }
   sta_connect();
   MDNS.begin(HOSTNAME);
   MDNS.addService("http", "tcp", 80);
