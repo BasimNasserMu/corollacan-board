@@ -3,9 +3,10 @@ import Observation
 import SwiftUI
 
 /// Self-update for a sideloaded app: finds a newer "app-<version>" release on GitHub, downloads the
-/// unsigned .ipa (checked against SHA256SUMS.txt) into Documents/Updates, then opens the Files app at
-/// that file. Tapping an .ipa in Files opens it in Dokkan (the owner of .ipa files), which signs and
-/// installs it. Share sheet > Dokkan does NOT work: Dokkan ignores files handed over that way.
+/// unsigned .ipa (checked against SHA256SUMS.txt) into Documents/Updates (Files > On My iPhone >
+/// CorollaCAN > Updates), then launches Dokkan. Dokkan ignores files handed to it from outside
+/// (share sheet or tapping in Files both just open its home screen), so the file is picked inside
+/// Dokkan; as the newest file it is at the top of Recents in Dokkan's picker.
 @MainActor
 @Observable
 final class AppUpdater {
@@ -110,11 +111,11 @@ struct AppUpdatePage: View {
                         HStack { ProgressView(); Text("Downloading…").foregroundStyle(.secondary) }
                     case let .ready(file):
                         Button {
-                            openInFiles(file)
+                            openDokkan()
                         } label: {
-                            Label("Show in Files", systemImage: "folder").bold()
+                            Label("Open دكـان KD", systemImage: "arrow.up.forward.app").bold()
                         }
-                        Text("Files opens at **\(file.lastPathComponent)**. **Tap the file** (don't use Share): it opens in دكـان KD, which signs and installs \(updater.latestVersion ?? "the update").")
+                        Text("In دكـان KD, add an app and pick **\(file.lastPathComponent)**: it's the newest file under Recents, or in On My iPhone > CorollaCAN > Updates.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     default:
@@ -139,9 +140,9 @@ struct AppUpdatePage: View {
         .task { await updater.check() }
     }
 
-    /// shareddocuments://<path> opens the Files app at that file.
-    private func openInFiles(_ file: URL) {
-        guard let url = URL(string: "shareddocuments://" + file.path(percentEncoded: true)) else { return }
+    /// Dokkan's own URL scheme with nothing after it: just launches the app.
+    private func openDokkan() {
+        guard let url = URL(string: "emad.seipa.app://") else { return }
         UIApplication.shared.open(url)
     }
 }
