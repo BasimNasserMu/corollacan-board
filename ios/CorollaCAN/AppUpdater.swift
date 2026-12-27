@@ -186,6 +186,9 @@ enum DokkanSigner {
               let package = URL(string: s) else { return }
         var head = URLRequest(url: package, timeoutInterval: 30)
         head.httpMethod = "HEAD"
+        // The download link also only answers iOS's installer (appstored); anything else gets
+        // /404. Ask the way appstored will, so this checks what the real install will see.
+        head.setValue("com.apple.appstored/1.0 iOS/\(osVersion)", forHTTPHeaderField: "User-Agent")
         let (_, response) = try await URLSession.shared.data(for: head)
         if let final = response.url, final.path.contains("404") || !final.path.lowercased().hasSuffix(".ipa") {
             throw BoardError.http(0, "Dokkan signed it, but its download link is refused (\(final.path)). Install it from Dokkan instead.")
