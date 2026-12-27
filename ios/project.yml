@@ -1,0 +1,49 @@
+name: CorollaCAN
+options:
+  bundleIdPrefix: com.corollacan
+  developmentLanguage: en
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: ""
+targets:
+  CorollaCAN:
+    type: application
+    platform: iOS
+    scheme: {}
+    sources:
+      - path: CorollaCAN
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.corollacan.board
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_PREVIEWS: YES
+    info:
+      path: CorollaCAN/Info.plist
+      properties:
+        CFBundleDisplayName: CorollaCAN
+        CFBundleDevelopmentRegion: en
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # Non-empty on purpose: some re-signers drop empty dicts, and without a launch
+        # screen iOS runs the app letterboxed in legacy (iPhone 5-size) compatibility mode.
+        UILaunchScreen:
+          UIImageRespectsSafeAreaInsets: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIRequiresFullScreen: true
+        UIApplicationSupportsIndirectInputEvents: true
+        # The board speaks plain HTTP on the local network (192.168.4.1, corollacan.local, hotspot IPs).
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        NSLocalNetworkUsageDescription: CorollaCAN talks to your LilyGO CAN board on the local Wi-Fi to show live car data, change its settings and update its firmware.
+        NSBonjourServices:
+          - _http._tcp
+          - _slcan._tcp
+        ITSAppUsesNonExemptEncryption: false

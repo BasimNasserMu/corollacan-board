@@ -1,0 +1,57 @@
+# LilyGO T-CAN485 listen-only firmware
+
+ESP32 CAN controller in **listen-only** mode at 500 kbit/s: it never sends a frame, an ACK or an
+error frame. Nothing in `src/main.cpp` calls `twai_transmit()`. Sending (auto-lock) is a separate
+firmware, not this one.
+
+## Build and flash over USB
+
+```
+cd firmware
+python -m platformio run -t upload --upload-port COM7
+```
+
+Use a USB-A to USB-C cable. With C-to-C the board only powers up in one plug orientation.
+
+## Ways in
+
+| What | Where |
+|---|---|
+| SLCAN over USB (LiteDash) | CH9102 at 921600. `L` or `O` opens the stream, `C` closes it, `v` gives the version, `?` the stats JSON, `#` the dashboard JSON. `t/T/r/R` are refused. |
+| SLCAN over TCP | port **3333** on either network. Same commands, read-only, and it can't change the bitrate. |
+| Dashboard | `http://192.168.4.1/` (board hotspot **CorollaCAN** / `corolla2021`), or `http://corollacan.local/` on your Wi-Fi |
+| JSON | `/api/state` (dashboard data), `/api/stats` (CAN, serial, TCP and Wi-Fi counters) |
+| Setup | `/setup`, admin login: two Wi-Fi networks (phone hotspot and home), admin password |
+| Firmware update | `curl -u admin:PASS -F firmware=@firmware.bin http://corollacan.local/update` |
+| Back to the previous firmware | `curl -u admin:PASS -X POST http://corollacan.local/rollback` |
+| Settings as JSON (iOS app) | `GET /api/config` (no passwords) and `POST /api/config` with form fields `ssid`/`pass`, `ssid2`/`pass2`, `admin`, `led`. Only the fields sent change. Admin login. |
+| Restart | `curl -u admin:PASS -X POST http://corollacan.local/api/reboot` |
+| Status LED on/off | `/setup` checkbox, or `curl -X POST "http://corollacan.local/api/led?on=0"` (`on=1` back on, GET reads it). Saved across reboots, no login needed. |
+| LiteDash local bridge (on the head unit) | `127.0.0.1:35001`, the same SLCAN lines LiteDash gets over USB (read-only) |
+
+The admin password is `corolla2021` until you change it on `/setup`.
+
+`/update` and `/rollback` are refused while the car is moving. "Parked" means the speed is 0, or
+no speed frame for 5 s. A partial or corrupt upload is rejected and the old firmware keeps running.
+There is no automatic rollback if a new firmware boots but misbehaves. Use `/rollback` for that,
+or USB flashing as the last resort.
+
+The built image is `.pio\build\tcan485\firmware.bin`. `/api/stats` shows the running slot (`partition`),
+its build time (`build`) and what `/rollback` would boot (`fw_other`).
+
+Releases: push a tag `fw-<version>` matching `FW_VERSION` in `src/main.cpp`. CI builds it and attaches
+`firmware.bin` and `SHA256SUMS.txt`, which the iOS app downloads, checks and installs.
+
+## Pins (LilyGO schematic)
+
+| Function | Pin |
+|---|---|
+| CAN TX / RX | 27 / 26 |
+| CAN_SE (SN65HVD231 Rs) | 23, LOW = high-speed mode |
+| ME2107_EN (5 V transceiver supply) | 16, HIGH = on |
+| WS2812 LED | 4 |
+
+The LED is blue when there is no traffic, green when frames are arriving, and red when CAN isn't
+running. It shows orange while booting. When switched off it stays dark, including at boot.
+
+The board has a **fixed 120 Ω termination (RY2)** across CAN-H/CAN-L.

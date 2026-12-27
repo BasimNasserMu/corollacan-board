@@ -1,0 +1,63 @@
+name: Firmware
+
+# Builds the LilyGO T-CAN485 firmware. A tag fw-<version> (matching FW_VERSION in
+# firmware/src/main.cpp) publishes a release with firmware.bin + SHA256SUMS.txt,
+# which the iOS app downloads and installs over Wi-Fi.
+on:
+  push:
+    branches: [main]
+    paths: ["firmware/**", ".github/workflows/firmware.yml"]
+    tags: ["fw-*"]
+  pull_request:
+    paths: ["firmware/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ hashFiles('firmware/platformio.ini') }}
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: Build
+        run: pio run -d firmware
+
+      - name: Collect
+        run: |
+          mkdir out
+          cp firmware/.pio/build/tcan485/firmware.bin out/
+          cd out && sha256sum firmware.bin > SHA256SUMS.txt && cat SHA256SUMS.txt
+          ls -l
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: out/
+          if-no-files-found: error
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/fw-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#fw-}"
+          grep -q "FW_VERSION = \"tcan485-lo ${version}\"" firmware/src/main.cpp || {
+            echo "Tag $tag does not match FW_VERSION in firmware/src/main.cpp"; exit 1; }
+          gh release create "$tag" out/firmware.bin out/SHA256SUMS.txt \
+            --title "Firmware ${version}" --generate-notes

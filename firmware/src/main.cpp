@@ -1,0 +1,959 @@
+// LilyGO T-CAN485: listen-only CAN tap for the 2021 Corolla.
+//
+// * CAN: ESP32 TWAI in TWAI_MODE_LISTEN_ONLY at 500 kbit/s. The controller never drives the
+//   bus: it sends no frames, no ACK bits and no error frames. This file never calls
+//   twai_transmit(); keep it that way (transmit belongs in a separate, explicit firmware).
+// * USB (CH9102, 921600 baud): SLCAN / Lawicel text protocol. Send "O\r" or "L\r" to start the
+//   frame stream, "C\r" to stop. Transmit commands (t/T/r/R) are refused with BELL.
+// * Wi-Fi: its own access point "CorollaCAN" (http://192.168.4.1/) and, once set up on /setup,
+//   also a client of your phone hotspot (http://corollacan.local/). Both serve:
+//     /            the same dashboard page as tools/web_dash.py
+//     /api/state   its JSON;  /api/stats  CAN, serial, Wi-Fi and TCP counters
+//     /setup       hotspot name/password and the admin password (admin login)
+//     /update      POST a firmware .bin (admin login, refused unless the car is parked)
+//     /rollback    POST: boot the previous firmware (admin login, parked only)
+//     /api/config  GET/POST the settings as JSON/form fields (admin login; used by the iOS app)
+//     /api/led     GET, or POST ?on=0|1: status LED switch;  /api/reboot  POST (admin login)
+//   TCP 3333: the same SLCAN protocol as USB (read-only: t/T/r/R refused, no bitrate change).
+//
+// Pins from LilyGO's pin_config.h and schematic (T-CAN485, arduino-esp32-libs_v3.0.1):
+//   CAN TX 27, CAN RX 26, CAN_SE 23 (SN65HVD231 Rs: LOW = high-speed mode),
+//   ME2107_EN 16 (5 V boost for the CAN/RS485 transceivers, HIGH = on), WS2812 LED 4.
+
+#include <Arduino.h>
+#include <ArduinoJson.h>
+#include <ESPmDNS.h>
+#include <Preferences.h>
+#include <Update.h>
+#include <WebServer.h>
+#include <WiFi.h>
+
+#include "driver/twai.h"
+#include "esp_ota_ops.h"
+#include "freertos/ringbuf.h"
+
+// ---- settings ------------------------------------------------------------------------------
+static const char *AP_SSID = "CorollaCAN";
+static const char *AP_PASS = "corolla2021";       // WPA2, at least 8 characters
+static const char *ADMIN_USER = "admin";
+static const char *ADMIN_DEFAULT = "corolla2021";  // until changed on /setup
+static const char *HOSTNAME = "corollacan";        // corollacan.local
+static const uint16_t TCP_PORT = 3333;
+static const int TCP_MAX = 3;
+static const uint32_t SERIAL_BAUD = 921600;
+static const char *FW_VERSION = "tcan485-lo 1.3";
+
+static Preferences PREFS;  // NVS namespace "cfg": sta_ssid, sta_pass, sta2_ssid, sta2_pass, admin, led
+static void led_set(bool on);
+static bool LED_ON = true;  // the status LED can be switched off (saved; /setup or POST /api/led?on=0)
+static String STA_SSID, STA_PASS, STA2_SSID, STA2_PASS, ADMIN_PASS;
+static int STA_TRY = 0;  // which saved network we are trying: 0 or 1
+
+static const gpio_num_t PIN_CAN_TX = GPIO_NUM_27;
+static const gpio_num_t PIN_CAN_RX = GPIO_NUM_26;
+static const int PIN_CAN_SE = 23;
+static const int PIN_BOOST_EN = 16;
+static const int PIN_LED = 4;
+
+// ---- frame store for the dashboard ---------------------------------------------------------
+struct Slot {
+  uint16_t id;
+  uint16_t stale_ms;  // same stale times as car_live.py STALE
+  uint8_t d[8];
+  uint8_t len;
+  uint32_t t_ms;  // 0 = never seen
+};
+
+static Slot SLOTS[] = {
+    {0x0B4, 1000}, {0x1C4, 1000}, {0x2C1, 1000}, {0x226, 1000}, {0x025, 1000}, {0x361, 1500},
+    {0x1D0, 1000}, {0x3BC, 3000}, {0x620, 3000}, {0x610, 3000}, {0x2D8, 3000}, {0x622, 3000},
+    {0x614, 3000}, {0x2F3, 3000}, {0x2F9, 3000}, {0x621, 3000}, {0x3B7, 3000}, {0x3BB, 3000},
+    {0x611, 3000}, {0x380, 3000}, {0x3B0, 3000}, {0x3C3, 3000}, {0x63B, 3000},
+};
+static const int NSLOTS = sizeof(SLOTS) / sizeof(SLOTS[0]);
+static portMUX_TYPE MUX = portMUX_INITIALIZER_UNLOCKED;
+
+// lock events (port of locks_live.note_event), written by the CAN task
+struct LockEvent {
+  uint32_t t_ms;
+  bool unlock;
+  const char *source;
+};
+static LockEvent LAST_LOCK = {0, false, nullptr};
+static uint8_t SEEN_LOCK[8];
+static uint8_t SEEN_LOCK_LEN = 0;
+static uint32_t SEEN_LOCK_T = 0;
+
+// counters
+static volatile uint32_t FRAMES = 0, SERIAL_DROPS = 0, NET_DROPS = 0;
+static volatile bool SLCAN_OPEN = false, SLCAN_TS = false;
+static volatile int NET_OPEN = 0;  // TCP clients with the stream open
+static uint32_t FPS = 0;
+static uint32_t BITRATE = 500000;
+static RingbufHandle_t NET_RB = nullptr;  // SLCAN lines for the TCP clients
+
+// ---- SLCAN output (CAN task) ---------------------------------------------------------------
+static const char HEX_[] = "0123456789ABCDEF";
+
+static int format_line(const twai_message_t &m, bool ts, char *buf) {
+  int n = 0;
+  bool ext = m.extd, rtr = m.rtr;
+  buf[n++] = ext ? (rtr ? 'R' : 'T') : (rtr ? 'r' : 't');
+  if (ext) {
+    for (int s = 28; s >= 0; s -= 4) buf[n++] = HEX_[(m.identifier >> s) & 0xF];
+  } else {
+    for (int s = 8; s >= 0; s -= 4) buf[n++] = HEX_[(m.identifier >> s) & 0xF];
+  }
+  uint8_t len = m.data_length_code > 8 ? 8 : m.data_length_code;
+  buf[n++] = HEX_[len];
+  if (!rtr)
+    for (int i = 0; i < len; i++) {
+      buf[n++] = HEX_[m.data[i] >> 4];
+      buf[n++] = HEX_[m.data[i] & 0xF];
+    }
+  if (ts) {
+    uint16_t t = millis() % 60000;
+    for (int s = 12; s >= 0; s -= 4) buf[n++] = HEX_[(t >> s) & 0xF];
+  }
+  buf[n++] = '\r';
+  return n;
+}
+
+static void slcan_send(const twai_message_t &m) {
+  char buf[40];
+  // never block the CAN task on a slow reader: drop the line and count it
+  if (SLCAN_OPEN) {
+    int n = format_line(m, SLCAN_TS, buf);
+    if (Serial.availableForWrite() >= n)
+      Serial.write((const uint8_t *)buf, n);
+    else
+      SERIAL_DROPS++;
+  }
+  if (NET_OPEN > 0 && NET_RB) {
+    int n = format_line(m, false, buf);
+    if (xRingbufferSend(NET_RB, buf, n, 0) != pdTRUE) NET_DROPS++;
+  }
+}
+
+static bool bitv(const uint8_t *d, uint8_t len, int byte, int b) { return len > byte && ((d[byte] >> b) & 1); }
+
+static void note_lock_event(const uint8_t *d, uint8_t len, uint32_t t) {
+  if (!bitv(d, len, 1, 7)) {
+    SEEN_LOCK_LEN = 0;
+    return;
+  }
+  if (len == SEEN_LOCK_LEN && memcmp(d, SEEN_LOCK, len) == 0 && t - SEEN_LOCK_T < 1500) return;
+  memcpy(SEEN_LOCK, d, len);
+  SEEN_LOCK_LEN = len;
+  SEEN_LOCK_T = t;
+  const char *src = (len > 2 && (d[2] & 0x7F) == 0x78) ? "auto-lock"
+                    : bitv(d, len, 2, 4)                 ? "passenger button"
+                                                         : "driver button";
+  portENTER_CRITICAL(&MUX);
+  LAST_LOCK = {t ? t : 1, (bool)bitv(d, len, 2, 7), src};
+  portEXIT_CRITICAL(&MUX);
+}
+
+static void can_task(void *) {
+  twai_message_t m;
+  for (;;) {
+    if (twai_receive(&m, pdMS_TO_TICKS(100)) != ESP_OK) continue;
+    FRAMES++;
+    uint32_t now = millis();
+    if (!m.extd && !m.rtr) {
+      for (int i = 0; i < NSLOTS; i++) {
+        if (SLOTS[i].id != m.identifier) continue;
+        uint8_t len = m.data_length_code > 8 ? 8 : m.data_length_code;
+        portENTER_CRITICAL(&MUX);
+        memcpy(SLOTS[i].d, m.data, len);
+        SLOTS[i].len = len;
+        SLOTS[i].t_ms = now ? now : 1;
+        portEXIT_CRITICAL(&MUX);
+        if (m.identifier == 0x621) note_lock_event(m.data, len, now);
+        break;
+      }
+    }
+    if (SLCAN_OPEN || NET_OPEN > 0) slcan_send(m);
+  }
+}
+
+static bool can_start(uint32_t bitrate) {
+  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(PIN_CAN_TX, PIN_CAN_RX, TWAI_MODE_LISTEN_ONLY);
+  g.rx_queue_len = 512;
+  g.tx_queue_len = 0;  // no transmit queue at all
+  twai_timing_config_t t;
+  switch (bitrate) {
+    case 125000: t = TWAI_TIMING_CONFIG_125KBITS(); break;
+    case 250000: t = TWAI_TIMING_CONFIG_250KBITS(); break;
+    case 1000000: t = TWAI_TIMING_CONFIG_1MBITS(); break;
+    default: t = TWAI_TIMING_CONFIG_500KBITS(); bitrate = 500000; break;
+  }
+  twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+  if (twai_driver_install(&g, &t, &f) != ESP_OK) return false;
+  if (twai_start() != ESP_OK) return false;
+  BITRATE = bitrate;
+  return true;
+}
+
+static void can_restart(uint32_t bitrate) {
+  twai_stop();
+  twai_driver_uninstall();
+  can_start(bitrate);
+}
+
+// ---- SLCAN commands (USB in loop, TCP in net_task) -----------------------------------------
+static String build_stats();
+static String build_state();
+
+static const uint32_t SLCAN_RATES[] = {10000, 20000, 50000, 100000, 125000, 250000, 500000, 800000, 1000000};
+
+// One command line from one session. usb = the USB port (may change bitrate); TCP sessions are
+// read-only observers and may only open/close their own stream.
+static void slcan_command(const char *c, Print &out, bool usb, bool &open) {
+  switch (c[0]) {
+    case 'O':  // open; the controller is listen-only either way
+    case 'L': open = true; out.print("\r"); break;
+    case 'C': open = false; out.print("\r"); break;
+    case 'S': {
+      int i = c[1] - '0';
+      uint32_t r = (i >= 0 && i <= 8) ? SLCAN_RATES[i] : 0;
+      bool ok = r == 125000 || r == 250000 || r == 500000 || r == 1000000;
+      if (ok && r == BITRATE) out.print("\r");  // already at that rate
+      else if (!ok || !usb || open || NET_OPEN > 0) out.print("\a");
+      else {
+        can_restart(r);
+        out.print("\r");
+      }
+      break;
+    }
+    case 'Z':
+      if (usb) SLCAN_TS = c[1] == '1';
+      out.print("\r");
+      break;
+    case 'V': out.print("V1013\r"); break;
+    case 'v': out.printf("v%s\r", FW_VERSION); break;
+    case 'N': out.print("NLG01\r"); break;
+    case 'F': out.print("F00\r"); break;
+    case 'M':
+    case 'm':
+    case 'X':
+    case 'W': out.print("\r"); break;  // accepted and ignored (we always accept every ID)
+    case '?': out.printf("%s\r", build_stats().c_str()); break;  // non-standard: counters as JSON
+    case '#': out.printf("%s\r", build_state().c_str()); break;  // non-standard: dashboard JSON
+    case 't': case 'T': case 'r': case 'R':  // transmit: refused, this firmware is listen-only
+    default: out.print("\a"); break;
+  }
+}
+
+struct LineIn {
+  char buf[32];
+  int n = 0;
+  // feed one char; returns true when buf holds a complete command line
+  bool feed(char ch) {
+    if (ch == '\r' || ch == '\n') {
+      bool full = n > 0;
+      buf[n] = 0;
+      n = 0;
+      return full;
+    }
+    if (n < (int)sizeof(buf) - 1) buf[n++] = ch;
+    return false;
+  }
+};
+
+static void poll_serial() {
+  static LineIn in;
+  bool open = SLCAN_OPEN;
+  while (Serial.available())
+    if (in.feed(Serial.read())) {
+      slcan_command(in.buf, Serial, true, open);
+      SLCAN_OPEN = open;
+    }
+}
+
+// ---- TCP SLCAN server (net_task, core 0) ---------------------------------------------------
+static WiFiServer TCP(TCP_PORT);
+
+struct NetSession {
+  WiFiClient c;
+  LineIn in;
+  bool open = false;
+};
+static NetSession SESS[TCP_MAX];
+static volatile int TCP_CLIENTS = 0;
+
+static void net_task(void *) {
+  TCP.begin();
+  TCP.setNoDelay(true);
+  for (;;) {
+    // new clients
+    if (TCP.hasClient()) {
+      WiFiClient nc = TCP.available();
+      int slot = -1;
+      for (int i = 0; i < TCP_MAX; i++)
+        if (!SESS[i].c.connected()) { slot = i; break; }
+      if (slot < 0) {
+        nc.print("busy\r");
+        nc.stop();
+      } else {
+        SESS[slot].c = nc;
+        SESS[slot].c.setNoDelay(true);
+        SESS[slot].open = false;
+        SESS[slot].in.n = 0;
+      }
+    }
+    // commands
+    int clients = 0, open = 0;
+    for (auto &s : SESS) {
+      if (!s.c.connected()) {
+        if (s.open) s.open = false;
+        continue;
+      }
+      clients++;
+      while (s.c.available())
+        if (s.in.feed(s.c.read())) slcan_command(s.in.buf, s.c, false, s.open);
+      if (s.open) open++;
+    }
+    TCP_CLIENTS = clients;
+    NET_OPEN = open;
+    // stream: everything queued goes to every open client
+    if (open > 0) {
+      size_t n = 0;
+      void *item = xRingbufferReceiveUpTo(NET_RB, &n, pdMS_TO_TICKS(10), 4096);
+      if (item) {
+        for (auto &s : SESS)
+          if (s.open && s.c.connected()) s.c.write((const uint8_t *)item, n);
+        vRingbufferReturnItem(NET_RB, item);
+      }
+    } else {
+      // nobody listening: drop whatever is left so a new client starts fresh
+      size_t n = 0;
+      void *item = xRingbufferReceiveUpTo(NET_RB, &n, 0, 32768);
+      if (item) vRingbufferReturnItem(NET_RB, item);
+      vTaskDelay(pdMS_TO_TICKS(10));
+    }
+  }
+}
+
+// ---- dashboard JSON (port of web_dash.snapshot) --------------------------------------------
+struct F {
+  uint8_t d[8];
+  uint8_t len;
+  uint32_t t;
+  bool ok;
+  uint8_t operator[](int i) const { return i < len ? d[i] : 0; }
+  bool b(int byte, int bt) const { return bitv(d, len, byte, bt); }
+};
+
+static F get(uint16_t id, uint32_t now) {
+  F f = {};
+  for (int i = 0; i < NSLOTS; i++) {
+    if (SLOTS[i].id != id) continue;
+    portENTER_CRITICAL(&MUX);
+    memcpy(f.d, SLOTS[i].d, 8);
+    f.len = SLOTS[i].len;
+    f.t = SLOTS[i].t_ms;
+    portEXIT_CRITICAL(&MUX);
+    f.ok = f.t && f.len && now - f.t <= SLOTS[i].stale_ms;
+    break;
+  }
+  return f;
+}
+
+// Big-endian DBC signal (@0): start = MSB bit number, as in the .dbc file (car_live.motorola)
+static bool motorola(const F &f, int start, int length, bool sgn, long &out) {
+  uint32_t v = 0;
+  int pos = start;
+  for (int k = 0; k < length; k++) {
+    int byte = pos / 8, b = pos % 8;
+    if (byte >= f.len) return false;
+    v = (v << 1) | ((f.d[byte] >> b) & 1);
+    pos = b == 0 ? pos + 15 : pos - 1;
+  }
+  long r = (long)v;
+  if (sgn && length < 32 && (v >> (length - 1))) r -= (1L << length);
+  out = r;
+  return true;
+}
+
+static double round1(double x) { return round(x * 10.0) / 10.0; }
+
+static String build_state() {
+  uint32_t now = millis();
+  JsonDocument s;
+  s["ok"] = true;
+  char src[64];
+  snprintf(src, sizeof(src), "live LilyGO T-CAN485 %luk listen-only", (unsigned long)(BITRATE / 1000));
+  s["source"] = src;
+  s["t"] = round(now / 10.0) / 100.0;
+  long v;
+
+  F spd = get(0x0B4, now), rpm = get(0x1C4, now), gas = get(0x2C1, now), brk = get(0x226, now),
+    st = get(0x025, now), ect = get(0x3BB, now), odo = get(0x611, now), ig = get(0x63B, now);
+  JsonObject dr = s["drive"].to<JsonObject>();
+  if (spd.ok && motorola(spd, 47, 16, false, v)) dr["speed"] = round1(v * 0.01); else dr["speed"] = nullptr;
+  if (rpm.ok && motorola(rpm, 7, 16, true, v)) dr["rpm"] = (long)round(v * 0.78125); else dr["rpm"] = nullptr;
+  if (ect.ok && ect.len > 2) dr["coolant"] = round1(ect[2] * 0.5 - 1.0); else dr["coolant"] = nullptr;
+  if (odo.ok && odo.len >= 8 && motorola(odo, 39, 32, false, v)) dr["odometer"] = (uint32_t)v; else dr["odometer"] = nullptr;
+  if (ig.ok && ig.len >= 8 && motorola(ig, 55, 16, false, v)) dr["ig_on_s"] = round1(v * 0.1); else dr["ig_on_s"] = nullptr;
+  if (gas.ok && motorola(gas, 55, 8, false, v)) dr["gas"] = v * 0.5; else dr["gas"] = nullptr;
+  if (brk.ok) dr["brake"] = brk.b(4, 5); else dr["brake"] = nullptr;
+  if (brk.ok && brk.len >= 2) dr["brake_pressure"] = ((brk[0] & 0x0F) << 8) | brk[1]; else dr["brake_pressure"] = nullptr;
+  if (st.ok && motorola(st, 3, 12, true, v)) dr["steer"] = v * 1.5; else dr["steer"] = nullptr;  // + = left
+
+  F clu = get(0x361, now);
+  if (clu.ok) {
+    JsonObject c = s["cruise"].to<JsonObject>();
+    c["main"] = clu.b(0, 2);
+    c["engaged"] = clu.b(0, 1);
+    if (clu.len > 5 && clu[5]) c["set_speed"] = clu[5]; else c["set_speed"] = nullptr;
+    JsonArray btn = c["buttons"].to<JsonArray>();
+    if (clu.b(0, 5)) btn.add("+RES");
+    if (clu.b(0, 4)) btn.add("-SET");
+    if (clu.b(0, 3)) btn.add("CANCEL");
+  } else {
+    s["cruise"] = nullptr;
+  }
+
+  F esp = get(0x3B7, now);
+  if (esp.ok) {
+    s["esp"]["trc_off"] = esp.b(1, 5);
+    s["esp"]["vsc_off"] = esp.b(1, 4);
+  } else {
+    s["esp"] = nullptr;
+  }
+
+  F g1d0 = get(0x1D0, now), g3bc = get(0x3BC, now), body = get(0x620, now);
+  long mode;
+  if (g3bc.ok && motorola(g3bc, 13, 6, false, mode) && mode == 2) {
+    s["gear"]["pos"] = "M";
+    long step;
+    if (motorola(g3bc, 39, 4, false, step) && step) s["gear"]["step"] = step; else s["gear"]["step"] = nullptr;
+  } else if (g1d0.ok) {
+    const char *p = nullptr;
+    if (g1d0.len > 2) switch (g1d0[2]) {
+        case 0x09: p = "P"; break;
+        case 0x02: p = "R"; break;
+        case 0x0C: p = "N"; break;
+        case 0x10: p = "D"; break;
+      }
+    if (p) s["gear"]["pos"] = p; else s["gear"]["pos"] = nullptr;
+    s["gear"]["step"] = nullptr;
+  } else {
+    s["gear"] = nullptr;
+  }
+  if (body.ok) s["handbrake"] = body.b(7, 4); else s["handbrake"] = nullptr;
+
+  F sw = get(0x2D8, now), lamps = get(0x622, now), bl = get(0x614, now);
+  JsonObject li = s["lights"].to<JsonObject>();
+  const char *swn = nullptr;
+  if (sw.ok && sw.len > 1) switch (sw[1]) {
+      case 0x01: swn = "OFF"; break;
+      case 0x08: swn = "PARKING"; break;
+      case 0x10: swn = "HEADLIGHTS"; break;
+    }
+  if (swn) li["switch"] = swn; else li["switch"] = nullptr;
+  if (sw.ok && sw.b(2, 4)) li["stalk"] = "HIGH";
+  else if (sw.ok && sw.b(2, 5)) li["stalk"] = "FLASH";
+  else li["stalk"] = nullptr;
+  if (lamps.ok) {
+    li["tail"] = lamps.b(2, 3);
+    li["parking"] = lamps.b(3, 4);
+    li["low"] = lamps.b(3, 5);
+    li["high"] = lamps.b(3, 6);
+    li["fog_front"] = lamps.b(3, 3);
+    li["fog_rear"] = lamps.b(3, 2);
+  } else {
+    for (const char *k : {"tail", "parking", "low", "high", "fog_front", "fog_rear"}) li[k] = nullptr;
+  }
+  if (bl.ok) {
+    int turn = bl.len > 3 ? (bl[3] >> 4) & 3 : -1;
+    li["turn"] = turn == 1 ? "left" : turn == 2 ? "right" : "none";  // stalk position, not the flash
+    li["hazard"] = bl.b(3, 3);
+  } else {
+    li["turn"] = nullptr;
+    li["hazard"] = nullptr;
+  }
+  if (body.ok) li["dimmed"] = body.b(4, 6); else li["dimmed"] = nullptr;
+
+  F ws = get(0x2F3, now), wm = get(0x2F9, now);
+  JsonObject wi = s["wipers"].to<JsonObject>();
+  const char *wsn = nullptr;
+  if (ws.ok && ws.len > 2) switch (ws[2]) {
+      case 0x01: wsn = "OFF"; break;
+      case 0x20: wsn = "LOW"; break;
+      case 0x02: wsn = "MED"; break;
+      case 0x04: wsn = "HIGH"; break;
+      case 0x10: wsn = "SINGLE"; break;
+    }
+  if (wsn) wi["stalk"] = wsn; else wi["stalk"] = nullptr;
+  if (ws.ok) wi["washer"] = ws.b(1, 3); else wi["washer"] = nullptr;
+  if (wm.ok) {
+    wi["motor"] = (wm[0] >> 5) & 3;
+    wi["pump"] = wm.b(0, 4);
+  } else {
+    wi["motor"] = nullptr;
+    wi["pump"] = nullptr;
+  }
+
+  if (body.ok) {
+    JsonObject d = s["doors"].to<JsonObject>();
+    d["fl"] = body.b(5, 5);
+    d["fr"] = body.b(5, 4);
+    d["rl"] = body.b(5, 2);
+    d["rr"] = body.b(5, 3);
+    d["trunk"] = body.b(5, 0);
+  } else {
+    s["doors"] = nullptr;
+  }
+
+  F ev = get(0x621, now);
+  LockEvent le;
+  portENTER_CRITICAL(&MUX);
+  le = LAST_LOCK;
+  portEXIT_CRITICAL(&MUX);
+  if (le.t_ms) {
+    s["locks"]["state"] = le.unlock ? "unlocked" : "locked";
+    s["locks"]["source"] = le.source;
+    s["locks"]["ago"] = (now - le.t_ms) / 1000;
+  } else if (ev.ok) {
+    s["locks"]["state"] = "unknown";
+    s["locks"]["source"] = nullptr;
+    s["locks"]["ago"] = nullptr;
+  } else {
+    s["locks"] = nullptr;
+  }
+
+  F pbelt = get(0x610, now);
+  if (body.ok) s["belts"]["driver"] = !body.b(7, 6); else s["belts"]["driver"] = nullptr;
+  if (pbelt.ok) s["belts"]["passenger"] = !pbelt.b(4, 3); else s["belts"]["passenger"] = nullptr;
+
+  F ac = get(0x380, now), ac2 = get(0x3B0, now), defog = get(0x3C3, now);
+  JsonObject cl = s["climate"].to<JsonObject>();
+  if (ac2.ok && ac2.len > 3) cl["outside_temp"] = (int)ac2[3] - 48; else cl["outside_temp"] = nullptr;
+  if (ac.ok) cl["ac"] = ac.b(0, 7);
+  else if (ac2.ok) cl["ac"] = ac2.b(5, 3);
+  else cl["ac"] = nullptr;
+  if (ac.ok) cl["blower"] = ac.b(1, 7); else cl["blower"] = nullptr;
+  if (defog.ok) cl["rear_demist"] = defog.b(0, 7); else cl["rear_demist"] = nullptr;
+
+  String out;
+  serializeJson(s, out);
+  return out;
+}
+
+static String build_stats() {
+  twai_status_info_t st = {};
+  twai_get_status_info(&st);
+  JsonDocument s;
+  s["fw"] = FW_VERSION;
+  s["uptime_s"] = millis() / 1000;
+  s["bitrate"] = BITRATE;
+  s["mode"] = "listen-only";
+  s["state"] = st.state == TWAI_STATE_RUNNING ? "running" : st.state == TWAI_STATE_BUS_OFF ? "bus-off" : "stopped";
+  s["frames"] = FRAMES;
+  s["fps"] = FPS;
+  s["rx_queued"] = st.msgs_to_rx;
+  s["rx_missed"] = st.rx_missed_count;
+  s["rx_overrun"] = st.rx_overrun_count;
+  s["bus_errors"] = st.bus_error_count;
+  s["slcan_open"] = (bool)SLCAN_OPEN;
+  s["serial_drops"] = SERIAL_DROPS;
+  s["tcp_clients"] = TCP_CLIENTS;
+  s["tcp_open"] = NET_OPEN;
+  s["tcp_drops"] = NET_DROPS;
+  s["ap_clients"] = WiFi.softAPgetStationNum();
+  JsonObject sta = s["wifi_client"].to<JsonObject>();
+  sta["connected"] = WiFi.isConnected();
+  if (WiFi.isConnected()) {
+    sta["ssid"] = WiFi.SSID();
+    sta["ip"] = WiFi.localIP().toString();
+    sta["rssi"] = WiFi.RSSI();
+  }
+  const esp_partition_t *run = esp_ota_get_running_partition();
+  s["partition"] = run ? run->label : "?";
+  s["led"] = LED_ON;
+  s["build"] = __DATE__ " " __TIME__;
+  s["mac"] = WiFi.macAddress();
+  s["ap_ip"] = WiFi.softAPIP().toString();
+  s["admin_default"] = ADMIN_PASS == ADMIN_DEFAULT;
+  // the other OTA slot: what /rollback would boot (null if it holds no valid firmware)
+  const esp_partition_t *other = esp_ota_get_next_update_partition(nullptr);
+  esp_app_desc_t od;
+  if (other && esp_ota_get_partition_description(other, &od) == ESP_OK) {
+    JsonObject o = s["fw_other"].to<JsonObject>();
+    o["partition"] = other->label;
+    o["built"] = String(od.date) + " " + od.time;
+  } else {
+    s["fw_other"] = nullptr;
+  }
+  String out;
+  serializeJson(s, out);
+  return out;
+}
+
+// ---- web -----------------------------------------------------------------------------------
+extern const char DASH_START[] asm("_binary_data_dashboard_html_start");
+extern const char DASH_END[] asm("_binary_data_dashboard_html_end");
+static WebServer web(80);
+
+static void send_json(const String &body) {
+  web.sendHeader("Cache-Control", "no-store");
+  web.sendHeader("Access-Control-Allow-Origin", "*");
+  web.send(200, "application/json", body);
+}
+
+static bool admin() {
+  if (web.authenticate(ADMIN_USER, ADMIN_PASS.c_str())) return true;
+  web.requestAuthentication(BASIC_AUTH, "CorollaCAN admin");
+  return false;
+}
+
+// Parked = speed 0 on the bus, or no speed frame for 5 s (car off / not connected).
+static bool parked(String &why) {
+  uint32_t now = millis();
+  F spd = get(0x0B4, now);
+  long v;
+  if (spd.t && now - spd.t < 5000 && motorola(spd, 47, 16, false, v) && v > 0) {
+    why = "car is moving (" + String(v * 0.01, 1) + " km/h): park first";
+    return false;
+  }
+  return true;
+}
+
+static String html_escape(const String &s) {
+  String o;
+  for (char c : s) {
+    if (c == '&') o += "&amp;";
+    else if (c == '<') o += "&lt;";
+    else if (c == '>') o += "&gt;";
+    else if (c == '"') o += "&quot;";
+    else o += c;
+  }
+  return o;
+}
+
+static uint32_t STA_SINCE = 0;  // when the current attempt started
+
+static void sta_begin(int which) {
+  const String &ssid = which ? STA2_SSID : STA_SSID;
+  const String &pass = which ? STA2_PASS : STA_PASS;
+  STA_TRY = which;
+  STA_SINCE = millis();
+  WiFi.disconnect(false, false);
+  if (ssid.length()) WiFi.begin(ssid.c_str(), pass.c_str());
+}
+
+static void sta_connect() { sta_begin(STA_SSID.length() ? 0 : 1); }
+
+// loop(): not connected for 20 s -> try the other saved network (phone hotspot <-> home Wi-Fi)
+static void sta_watch() {
+  if (WiFi.isConnected()) {
+    STA_SINCE = millis();
+    return;
+  }
+  if (millis() - STA_SINCE < 20000) return;
+  bool has0 = STA_SSID.length(), has1 = STA2_SSID.length();
+  if (!has0 && !has1) return;
+  sta_begin(has0 && has1 ? 1 - STA_TRY : (has0 ? 0 : 1));
+}
+
+static void page_setup() {
+  if (!admin()) return;
+  String msg;
+  if (web.method() == HTTP_POST) {
+    String ssid = web.arg("ssid"), pass = web.arg("pass"), ssid2 = web.arg("ssid2"), pass2 = web.arg("pass2"),
+           np = web.arg("admin");
+    if (np.length() && np.length() < 8) {
+      msg = "Admin password must be at least 8 characters. Nothing saved.";
+    } else {
+      // an empty password field keeps the saved one, unless the network name changed
+      if (!(ssid == STA_SSID && pass.isEmpty())) STA_PASS = pass;
+      if (!(ssid2 == STA2_SSID && pass2.isEmpty())) STA2_PASS = pass2;
+      STA_SSID = ssid;
+      STA2_SSID = ssid2;
+      PREFS.putString("sta_ssid", STA_SSID);
+      PREFS.putString("sta_pass", STA_PASS);
+      PREFS.putString("sta2_ssid", STA2_SSID);
+      PREFS.putString("sta2_pass", STA2_PASS);
+      if (np.length()) {
+        ADMIN_PASS = np;
+        PREFS.putString("admin", ADMIN_PASS);
+      }
+      led_set(web.hasArg("led"));
+      sta_connect();
+      msg = (STA_SSID.length() || STA2_SSID.length()) ? String("Saved. Joining ...") : String("Saved. Wi-Fi client off.");
+    }
+  }
+  String p =
+      "<!doctype html><meta name=viewport content='width=device-width'><title>CorollaCAN setup</title>"
+      "<style>body{font:16px system-ui;margin:16px;max-width:420px;background:#111;color:#eee}"
+      "input{width:100%;padding:8px;margin:4px 0 12px;box-sizing:border-box}button{padding:10px 18px}"
+      "small{color:#999}</style><h2>CorollaCAN setup</h2>";
+  if (msg.length()) p += "<p><b>" + msg + "</b></p>";
+  p += "<p>Wi-Fi client: " + (WiFi.isConnected() ? "connected to " + html_escape(WiFi.SSID()) + ", " +
+       WiFi.localIP().toString() + " (corollacan.local)" : String("not connected")) + "</p>";
+  p += "<form method=post><label>Network 1: phone hotspot name<input name=ssid value=\"" + html_escape(STA_SSID) +
+       "\"></label><label>Password <small>(empty = keep the saved one)</small>"
+       "<input name=pass type=password></label><label>Network 2: home Wi-Fi name <small>(optional)</small>"
+       "<input name=ssid2 value=\"" + html_escape(STA2_SSID) + "\"></label><label>Password <small>(empty = keep)"
+       "</small><input name=pass2 type=password></label><label>New admin password <small>(optional, 8+ chars; "
+       "used for this page and firmware updates)</small><input name=admin type=password></label>"
+       "<label><input type=checkbox name=led style='width:auto'" + String(LED_ON ? " checked" : "") +
+       "> Status LED on</label><br><br><button>Save</button></form><p><small>" + String(FW_VERSION) + " &middot; " +
+       html_escape(esp_ota_get_running_partition()->label) + "</small></p>";
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(200, "text/html; charset=utf-8", p);
+}
+
+// OTA: curl -u admin:PASS -F firmware=@firmware.bin http://corollacan.local/update
+static String OTA_ERROR;
+static bool OTA_ALLOWED = false;
+
+static void ota_upload() {
+  HTTPUpload &u = web.upload();
+  if (u.status == UPLOAD_FILE_START) {
+    OTA_ERROR = "";
+    OTA_ALLOWED = false;
+    String why;
+    if (!web.authenticate(ADMIN_USER, ADMIN_PASS.c_str())) OTA_ERROR = "401";
+    else if (!parked(why)) OTA_ERROR = why;
+    else if (!Update.begin(UPDATE_SIZE_UNKNOWN)) OTA_ERROR = String("begin failed: ") + Update.errorString();
+    else OTA_ALLOWED = true;
+  } else if (u.status == UPLOAD_FILE_WRITE && OTA_ALLOWED) {
+    if (Update.write(u.buf, u.currentSize) != u.currentSize) {
+      OTA_ERROR = String("write failed: ") + Update.errorString();
+      Update.abort();
+      OTA_ALLOWED = false;
+    }
+  } else if (u.status == UPLOAD_FILE_END && OTA_ALLOWED) {
+    // end(true) checks the image; a bad or partial upload never becomes the boot firmware
+    if (!Update.end(true)) OTA_ERROR = String("image rejected: ") + Update.errorString();
+  } else if (u.status == UPLOAD_FILE_ABORTED) {
+    if (OTA_ALLOWED) Update.abort();
+    OTA_ERROR = "upload aborted";
+  }
+}
+
+static void ota_done() {
+  if (OTA_ERROR == "401") {
+    web.requestAuthentication(BASIC_AUTH, "CorollaCAN admin");
+    return;
+  }
+  if (OTA_ERROR.length()) {
+    web.send(409, "text/plain", "update refused: " + OTA_ERROR + "\n");
+    return;
+  }
+  if (!OTA_ALLOWED) {
+    web.send(400, "text/plain", "no firmware file in the request (use -F firmware=@firmware.bin)\n");
+    return;
+  }
+  web.send(200, "text/plain", "update OK, rebooting into the new firmware\n");
+  delay(300);
+  ESP.restart();
+}
+
+static void rollback() {
+  if (!admin()) return;
+  String why;
+  if (!parked(why)) {
+    web.send(409, "text/plain", "rollback refused: " + why + "\n");
+    return;
+  }
+  const esp_partition_t *other = esp_ota_get_next_update_partition(nullptr);
+  esp_app_desc_t d;
+  if (!other || esp_ota_get_partition_description(other, &d) != ESP_OK) {
+    web.send(409, "text/plain", "no previous firmware in the other slot\n");
+    return;
+  }
+  if (esp_ota_set_boot_partition(other) != ESP_OK) {
+    web.send(500, "text/plain", "could not select the other slot\n");
+    return;
+  }
+  web.send(200, "text/plain", String("rolling back to ") + other->label + " (built " + d.date + " " + d.time + "), rebooting\n");
+  delay(300);
+  ESP.restart();
+}
+
+// GET /api/config: the settings without passwords.
+static void api_config_get() {
+  if (!admin()) return;
+  JsonDocument d;
+  d["ssid1"] = STA_SSID;
+  d["ssid2"] = STA2_SSID;
+  d["led"] = LED_ON;
+  d["hostname"] = HOSTNAME;
+  d["ap_ssid"] = AP_SSID;
+  d["admin_default"] = ADMIN_PASS == ADMIN_DEFAULT;
+  String out;
+  serializeJson(d, out);
+  send_json(out);
+}
+
+static void json_reply(int code, bool ok, const String &msg) {
+  JsonDocument d;
+  d["ok"] = ok;
+  d["message"] = msg;
+  String out;
+  serializeJson(d, out);
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(code, "application/json", out);
+}
+
+// POST /api/config (form fields): only the fields sent change.
+//   ssid/pass, ssid2/pass2: a network; empty or missing pass keeps the saved one unless the name changed
+//   admin: new admin password (8+ chars);  led: 0|1
+static void api_config_post() {
+  if (!admin()) return;
+  if (web.hasArg("admin") && web.arg("admin").length() < 8) {
+    json_reply(400, false, "Admin password must be at least 8 characters. Nothing saved.");
+    return;
+  }
+  bool wifi = false;
+  if (web.hasArg("ssid")) {
+    String n = web.arg("ssid"), pw = web.arg("pass");
+    if (pw.length()) STA_PASS = pw;
+    else if (n != STA_SSID) STA_PASS = "";
+    STA_SSID = n;
+    wifi = true;
+  }
+  if (web.hasArg("ssid2")) {
+    String n = web.arg("ssid2"), pw = web.arg("pass2");
+    if (pw.length()) STA2_PASS = pw;
+    else if (n != STA2_SSID) STA2_PASS = "";
+    STA2_SSID = n;
+    wifi = true;
+  }
+  if (wifi) {
+    PREFS.putString("sta_ssid", STA_SSID);
+    PREFS.putString("sta_pass", STA_PASS);
+    PREFS.putString("sta2_ssid", STA2_SSID);
+    PREFS.putString("sta2_pass", STA2_PASS);
+  }
+  if (web.hasArg("admin")) {
+    ADMIN_PASS = web.arg("admin");
+    PREFS.putString("admin", ADMIN_PASS);
+  }
+  if (web.hasArg("led")) led_set(web.arg("led") == "1");
+  json_reply(200, true, wifi ? "Saved. Rejoining Wi-Fi." : "Saved.");
+  // reply first: rejoining can drop the connection this request came in on
+  if (wifi) {
+    delay(100);
+    sta_connect();
+  }
+}
+
+static void api_reboot() {
+  if (!admin()) return;
+  json_reply(200, true, "Rebooting.");
+  delay(300);
+  ESP.restart();
+}
+
+static void web_setup() {
+  web.on("/setup", HTTP_GET, page_setup);
+  web.on("/setup", HTTP_POST, page_setup);
+  web.on("/update", HTTP_POST, ota_done, ota_upload);
+  web.on("/rollback", HTTP_POST, rollback);
+  web.on("/api/config", HTTP_GET, api_config_get);
+  web.on("/api/config", HTTP_POST, api_config_post);
+  web.on("/api/reboot", HTTP_POST, api_reboot);
+  web.on("/", HTTP_GET, [] {
+    web.sendHeader("Cache-Control", "no-store");
+    // embed_txtfiles appends a NUL terminator; don't send it
+    web.send_P(200, "text/html; charset=utf-8", DASH_START, DASH_END - DASH_START - 1);
+  });
+  web.on("/index.html", HTTP_GET, [] { web.sendHeader("Location", "/"); web.send(302); });
+  web.on("/api/state", HTTP_GET, [] { send_json(build_state()); });
+  web.on("/api/stats", HTTP_GET, [] { send_json(build_stats()); });
+  // LED switch: GET /api/led -> {"led":true}; POST /api/led?on=0|1 (no login: it only turns a light on/off)
+  web.on("/api/led", HTTP_GET, [] { send_json(String("{\"led\":") + (LED_ON ? "true" : "false") + "}"); });
+  web.on("/api/led", HTTP_POST, [] {
+    String on = web.arg("on");
+    if (on != "0" && on != "1") {
+      web.send(400, "text/plain", "use on=0 or on=1\n");
+      return;
+    }
+    led_set(on == "1");
+    send_json(String("{\"led\":") + (LED_ON ? "true" : "false") + "}");
+  });
+  web.onNotFound([] { web.send(404, "text/plain", "not found"); });
+  web.begin();
+}
+
+// ---- status LED ----------------------------------------------------------------------------
+static uint8_t LED_RGB[3] = {0, 0, 0};  // the colour the status wants, shown only while LED_ON
+
+static void led(uint8_t r, uint8_t g, uint8_t b) {
+  LED_RGB[0] = r, LED_RGB[1] = g, LED_RGB[2] = b;
+  if (LED_ON) neopixelWrite(PIN_LED, r, g, b);
+  else neopixelWrite(PIN_LED, 0, 0, 0);
+}
+
+static void led_set(bool on) {
+  LED_ON = on;
+  PREFS.putBool("led", on);
+  led(LED_RGB[0], LED_RGB[1], LED_RGB[2]);
+}
+
+static void led_update() {
+  static uint32_t last_frames = 0, last = 0;
+  uint32_t now = millis();
+  if (now - last < 1000) return;
+  uint32_t f = FRAMES;
+  FPS = (f - last_frames) * 1000 / (now - last);
+  last_frames = f;
+  last = now;
+  twai_status_info_t st = {};
+  twai_get_status_info(&st);
+  if (st.state != TWAI_STATE_RUNNING) led(16, 0, 0);  // red: CAN not running
+  else if (FPS > 0) led(0, 12, 0);  // green: frames arriving
+  else led(0, 0, 16);  // blue: no traffic
+}
+
+void setup() {
+  Serial.setTxBufferSize(8192);
+  Serial.setRxBufferSize(256);
+  Serial.begin(SERIAL_BAUD);
+
+  pinMode(PIN_BOOST_EN, OUTPUT);
+  digitalWrite(PIN_BOOST_EN, HIGH);  // 5 V for the CAN transceiver
+  pinMode(PIN_CAN_SE, OUTPUT);
+  digitalWrite(PIN_CAN_SE, LOW);  // SN65HVD231 high-speed mode
+  PREFS.begin("cfg", false);
+  LED_ON = PREFS.getBool("led", true);
+  led(16, 8, 0);  // orange: booting
+  delay(20);
+
+  STA_SSID = PREFS.getString("sta_ssid", "");
+  STA_PASS = PREFS.getString("sta_pass", "");
+  STA2_SSID = PREFS.getString("sta2_ssid", "");
+  STA2_PASS = PREFS.getString("sta2_pass", "");
+  ADMIN_PASS = PREFS.getString("admin", ADMIN_DEFAULT);
+
+  NET_RB = xRingbufferCreate(32768, RINGBUF_TYPE_BYTEBUF);
+  if (!can_start(500000)) led(16, 0, 0);
+  xTaskCreatePinnedToCore(can_task, "can", 4096, nullptr, 5, nullptr, 1);
+
+  WiFi.persistent(false);  // our own NVS keys hold the settings
+  WiFi.setHostname(HOSTNAME);
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(AP_SSID, AP_PASS, 6, 0, 4);
+  sta_connect();
+  MDNS.begin(HOSTNAME);
+  MDNS.addService("http", "tcp", 80);
+  MDNS.addService("slcan", "tcp", TCP_PORT);
+  web_setup();
+  xTaskCreatePinnedToCore(net_task, "net", 6144, nullptr, 2, nullptr, 0);
+
+  // this firmware booted fine: keep it (matters only if the bootloader has rollback enabled)
+  esp_ota_mark_app_valid_cancel_rollback();
+}
+
+void loop() {
+  poll_serial();
+  web.handleClient();
+  sta_watch();
+  led_update();
+  delay(1);
+}
