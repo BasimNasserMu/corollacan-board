@@ -4,6 +4,7 @@ import SwiftUI
 struct CorollaCANApp: App {
     @State private var store = BoardStore()
     @State private var updater = AppUpdater()
+    @State private var live = LiveModel()
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
@@ -11,6 +12,7 @@ struct CorollaCANApp: App {
         // (Files can hide app folders with nothing in them) and is where .bin files go.
         if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
             try? FileManager.default.createDirectory(at: docs.appendingPathComponent("Firmware"), withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: docs.appendingPathComponent("Recordings"), withIntermediateDirectories: true)
         }
     }
 
@@ -19,6 +21,8 @@ struct CorollaCANApp: App {
             TabView {
                 DashboardView()
                     .tabItem { Label("Dashboard", systemImage: "gauge.with.dots.needle.67percent") }
+                LiveView()
+                    .tabItem { Label("Live", systemImage: "waveform.path.ecg") }
                 FirmwareView()
                     .tabItem { Label("Firmware", systemImage: "arrow.down.circle") }
                 SettingsView()
@@ -27,6 +31,7 @@ struct CorollaCANApp: App {
             }
             .environment(store)
             .environment(updater)
+            .environment(live)
             .preferredColorScheme(.dark)
             .tint(.orange)
             .onAppear { store.start() }
