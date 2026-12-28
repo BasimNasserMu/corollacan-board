@@ -15,6 +15,8 @@
 //     /api/config  GET/POST the settings as JSON/form fields (admin login; used by the iOS app)
 //     /api/led     GET, or POST ?on=0|1: status LED switch;  /api/reboot  POST (admin login)
 //   TCP 3333: the same SLCAN protocol as USB (read-only: t/T/r/R refused, no bitrate change).
+//             Non-standard "#1\r": the board then pushes "#<dashboard JSON>\r" whenever a value
+//             changes (at most every 50 ms) and at least once a second; "#0\r" stops it.
 //
 // Pins from LilyGO's pin_config.h and schematic (T-CAN485, arduino-esp32-libs_v3.0.1):
 //   CAN TX 27, CAN RX 26, CAN_SE 23 (SN65HVD231 Rs: LOW = high-speed mode),
@@ -39,9 +41,9 @@ static const char *ADMIN_USER = "admin";
 static const char *ADMIN_DEFAULT = "corolla2021";  // until changed on /setup
 static const char *HOSTNAME = "corollacan";        // corollacan.local
 static const uint16_t TCP_PORT = 3333;
-static const int TCP_MAX = 3;
+static const int TCP_MAX = 4;
 static const uint32_t SERIAL_BAUD = 921600;
-static const char *FW_VERSION = "tcan485-lo 1.5";
+static const char *FW_VERSION = "tcan485-lo 1.6";
 
 static Preferences PREFS;  // NVS namespace "cfg": sta_ssid, sta_pass, sta2_ssid, sta2_pass, admin, led, ap_mode (ap_auto: 1.4)
 static void led_set(bool on);
@@ -92,6 +94,14 @@ static volatile int NET_OPEN = 0;  // TCP clients with the stream open
 static uint32_t FPS = 0;
 static uint32_t BITRATE = 500000;
 static RingbufHandle_t NET_RB = nullptr;  // SLCAN lines for the TCP clients
+
+// dashboard push ("#1" on TCP): loop() builds the JSON, net_task sends it
+static volatile int NET_PUSH = 0;        // TCP clients that asked for it
+static const size_t PUSH_MAX = 3072;
+static char PUSH_BUF[PUSH_MAX];          // "#{...}\r", guarded by PUSH_LOCK
+static size_t PUSH_LEN = 0;
+static volatile uint32_t PUSH_SEQ = 0;   // bumped on every new PUSH_BUF
+static SemaphoreHandle_t PUSH_LOCK = nullptr;
 
 // ---- SLCAN output (CAN task) ---------------------------------------------------------------
 static const char HEX_[] = "0123456789ABCDEF";
@@ -242,7 +252,10 @@ static void slcan_command(const char *c, Print &out, bool usb, bool &open) {
     case 'X':
     case 'W': out.print("\r"); break;  // accepted and ignored (we always accept every ID)
     case '?': out.printf("%s\r", build_stats().c_str()); break;  // non-standard: counters as JSON
-    case '#': out.printf("%s\r", build_state().c_str()); break;  // non-standard: dashboard JSON
+    case '#':  // non-standard: dashboard JSON once ("#1"/"#0" push is TCP only, see net_task)
+      if (c[1]) out.print("\a");
+      else out.printf("%s\r", build_state().c_str());
+      break;
     case '!':  // non-standard, USB only: "!ap" status, "!ap=always", "!ap=auto"
       if (usb && ap_serial(c + 1, out)) break;
       out.print("\a");
@@ -285,7 +298,21 @@ struct NetSession {
   WiFiClient c;
   LineIn in;
   bool open = false;
+  bool push = false;
+  uint32_t sent = 0;  // last PUSH_SEQ sent to this client
 };
+
+static char PUSH_OUT[PUSH_MAX];  // net_task's copy of PUSH_BUF
+
+// "#1" / "#0": start/stop the dashboard push for this client. Returns false for other lines.
+static bool push_command(NetSession &s) {
+  const char *c = s.in.buf;
+  if (c[0] != '#' || (c[1] != '0' && c[1] != '1') || c[2]) return false;
+  s.push = c[1] == '1';
+  s.sent = PUSH_SEQ - 1;  // send the current state right away
+  s.c.print("\r");
+  return true;
+}
 static NetSession SESS[TCP_MAX];
 static volatile int TCP_CLIENTS = 0;
 
@@ -306,23 +333,46 @@ static void net_task(void *) {
         SESS[slot].c = nc;
         SESS[slot].c.setNoDelay(true);
         SESS[slot].open = false;
+        SESS[slot].push = false;
         SESS[slot].in.n = 0;
       }
     }
     // commands
-    int clients = 0, open = 0;
+    int clients = 0, open = 0, push = 0;
     for (auto &s : SESS) {
       if (!s.c.connected()) {
-        if (s.open) s.open = false;
+        s.open = false;
+        s.push = false;
         continue;
       }
       clients++;
       while (s.c.available())
-        if (s.in.feed(s.c.read())) slcan_command(s.in.buf, s.c, false, s.open);
+        if (s.in.feed(s.c.read()) && !push_command(s)) slcan_command(s.in.buf, s.c, false, s.open);
       if (s.open) open++;
+      if (s.push) push++;
     }
     TCP_CLIENTS = clients;
     NET_OPEN = open;
+    NET_PUSH = push;
+    // dashboard push: the newest state to every client that has not had it yet
+    if (push > 0) {
+      uint32_t seq = PUSH_SEQ;
+      size_t n = 0;
+      bool copied = false;
+      for (auto &s : SESS) {
+        if (!s.push || s.sent == seq || !s.c.connected()) continue;
+        if (!copied) {
+          xSemaphoreTake(PUSH_LOCK, portMAX_DELAY);
+          seq = PUSH_SEQ;
+          n = PUSH_LEN;
+          memcpy(PUSH_OUT, PUSH_BUF, n);
+          xSemaphoreGive(PUSH_LOCK);
+          copied = true;
+        }
+        if (n) s.c.write((const uint8_t *)PUSH_OUT, n);
+        s.sent = seq;
+      }
+    }
     // stream: everything queued goes to every open client
     if (open > 0) {
       size_t n = 0;
@@ -549,6 +599,39 @@ static String build_state() {
   return out;
 }
 
+// loop(): rebuild the dashboard JSON every 50 ms while someone wants the push; publish it when
+// anything but the "t" clock changed, or once a second as a heartbeat.
+static void state_push() {
+  static uint32_t last_build = 0, last_pub = 0;
+  static String prev;
+  if (NET_PUSH <= 0) {
+    prev = "";
+    return;
+  }
+  uint32_t now = millis();
+  if (now - last_build < 50) return;
+  last_build = now;
+  String js = build_state();
+  // compare without the "t" value, which changes every time
+  String key = js;
+  int a = key.indexOf(",\"t\":");
+  if (a >= 0) {
+    int b = key.indexOf(',', a + 5);
+    key.remove(a, (b < 0 ? key.length() : b) - a);
+  }
+  if (key == prev && now - last_pub < 1000) return;
+  if (js.length() + 2 > PUSH_MAX) return;  // cannot happen with today's fields
+  prev = key;
+  last_pub = now;
+  xSemaphoreTake(PUSH_LOCK, portMAX_DELAY);
+  PUSH_BUF[0] = '#';
+  memcpy(PUSH_BUF + 1, js.c_str(), js.length());
+  PUSH_BUF[js.length() + 1] = '\r';
+  PUSH_LEN = js.length() + 2;
+  PUSH_SEQ = PUSH_SEQ + 1;
+  xSemaphoreGive(PUSH_LOCK);
+}
+
 static void ap_stats(JsonObject o);
 
 static String build_stats() {
@@ -570,6 +653,7 @@ static String build_stats() {
   s["serial_drops"] = SERIAL_DROPS;
   s["tcp_clients"] = TCP_CLIENTS;
   s["tcp_open"] = NET_OPEN;
+  s["tcp_push"] = NET_PUSH;
   s["tcp_drops"] = NET_DROPS;
   s["ap_clients"] = WiFi.softAPgetStationNum();
   ap_stats(s["ap"].to<JsonObject>());
@@ -1096,6 +1180,7 @@ void setup() {
   pinMode(PIN_BOOT, INPUT_PULLUP);
 
   NET_RB = xRingbufferCreate(32768, RINGBUF_TYPE_BYTEBUF);
+  PUSH_LOCK = xSemaphoreCreateMutex();
   if (!can_start(500000)) led(16, 0, 0);
   xTaskCreatePinnedToCore(can_task, "can", 4096, nullptr, 5, nullptr, 1);
 
@@ -1122,6 +1207,7 @@ void setup() {
 void loop() {
   poll_serial();
   web.handleClient();
+  state_push();
   sta_watch();
   ap_watch();
   boot_button_watch();

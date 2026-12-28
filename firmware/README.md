@@ -19,6 +19,7 @@ Use a USB-A to USB-C cable. With C-to-C the board only powers up in one plug ori
 |---|---|
 | SLCAN over USB (LiteDash) | CH9102 at 921600. `L` or `O` opens the stream, `C` closes it, `v` gives the version, `?` the stats JSON, `#` the dashboard JSON. `t/T/r/R` are refused. |
 | SLCAN over TCP | port **3333** on either network. Same commands, read-only, and it can't change the bitrate. |
+| Dashboard push | on port 3333, send `#1\r` and the board sends `#<same JSON as /api/state>\r` whenever a value changes (at most every 50 ms) and at least once a second; `#0\r` stops it. Up to 4 TCP clients. The iOS app uses this from firmware 1.6. |
 | Dashboard | `http://192.168.4.1/` (board hotspot **CorollaCAN** / `corolla2021`), or `http://corollacan.local/` on your Wi-Fi |
 | JSON | `/api/state` (dashboard data), `/api/stats` (CAN, serial, TCP and Wi-Fi counters) |
 | Setup | `/setup`, admin login: two Wi-Fi networks (phone hotspot and home), admin password |

@@ -77,6 +77,17 @@ final class BoardStore {
     private var failures = 0
     private var tick = 0
 
+    /// Dashboard push over TCP 3333 (firmware 1.6+); HTTP polling covers older firmware and gaps.
+    @ObservationIgnored private var push: StatePush?
+    @ObservationIgnored private var pushHost: String?
+    /// Hosts whose firmware has no push; polled over HTTP until reconnect().
+    @ObservationIgnored private var noPush = Set<String>()
+    @ObservationIgnored private var lastPush: Date?
+    @ObservationIgnored private var lastStats = Date.distantPast
+
+    /// True while live values arrive by push instead of polling.
+    var isPushing: Bool { lastPush.map { Date().timeIntervalSince($0) < 2.5 } ?? false }
+
     var isConnected: Bool { client != nil }
 
     /// Addresses tried in order: manual, mDNS name, the board's own hotspot, last good one.
@@ -101,7 +112,7 @@ final class BoardStore {
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.step()
-                let wait: Duration = self.client == nil ? .seconds(2) : .milliseconds(500)
+                let wait: Duration = self.client == nil ? .seconds(2) : .milliseconds(self.isPushing ? 500 : 250)
                 try? await Task.sleep(for: wait)
             }
         }
@@ -110,9 +121,49 @@ final class BoardStore {
     func stop() {
         loop?.cancel()
         loop = nil
+        stopPush()
+    }
+
+    private func syncPush() {
+        let host = client?.host
+        guard let host, !paused, !noPush.contains(host) else {
+            stopPush()
+            return
+        }
+        guard pushHost != host else { return }
+        stopPush()
+        pushHost = host
+        let p = push ?? StatePush { [weak self] event in
+            Task { @MainActor in self?.handle(event, from: host) }
+        }
+        push = p
+        p.start(host: host)
+    }
+
+    private func stopPush() {
+        push?.stop()
+        push = nil
+        pushHost = nil
+        lastPush = nil
+    }
+
+    private func handle(_ event: StatePush.Event, from host: String) {
+        guard host == pushHost else { return }
+        switch event {
+        case let .state(c):
+            if car != c { car = c }
+            lastPush = Date()
+            lastSeen = lastPush
+            failures = 0
+        case .unsupported:
+            noPush.insert(host)
+            stopPush()
+        }
     }
 
     func reconnect() {
+        stopPush()
+        noPush.removeAll()
         client = nil
         stats = nil
         car = nil
@@ -145,21 +196,28 @@ final class BoardStore {
     }
 
     private func step() async {
+        syncPush()
         if paused { return }
         guard let client else {
             await discover()
+            syncPush()
             return
         }
         do {
-            car = try await client.get("/api/state", as: CarState.self, timeout: 3)
-            tick += 1
-            if stats == nil || tick % 4 == 0 {
+            // live values come by push when the firmware has it; poll only without it
+            if !isPushing {
+                let c = try await client.get("/api/state", as: CarState.self, timeout: 3)
+                if car != c { car = c }
+                lastSeen = Date()
+            }
+            if stats == nil || Date().timeIntervalSince(lastStats) >= 2 {
                 let s = try await client.get("/api/stats", as: BoardStats.self, timeout: 3)
                 stats = s
+                lastStats = Date()
                 remember(s)
+                lastSeen = Date()
             }
             failures = 0
-            lastSeen = Date()
         } catch {
             failures += 1
             if failures >= 3 {
