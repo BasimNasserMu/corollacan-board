@@ -42,6 +42,7 @@ jobs:
         run: |
           mkdir out
           cp firmware/.pio/build/tcan485/firmware.bin out/
+          cp firmware/.pio/build/tcan485/firmware.elf out/ || true
           cd out && sha256sum firmware.bin > SHA256SUMS.txt && cat SHA256SUMS.txt
           ls -l
 
