@@ -55,7 +55,7 @@ static const char *HOSTNAME = "corollacan";        // corollacan.local
 static const uint16_t TCP_PORT = 3333;
 static const int TCP_MAX = 4;
 static const uint32_t SERIAL_BAUD = 921600;
-static const char *FW_VERSION = "tcan485-lo 1.8.0";
+static const char *FW_VERSION = "tcan485-lo 1.8.1";
 
 static Preferences PREFS;  // NVS namespace "cfg": sta_ssid, sta_pass, sta2_ssid, sta2_pass, admin, led, ap_mode (ap_auto: 1.4)
 static void led_set(bool on);
@@ -1171,9 +1171,9 @@ static uint32_t OBD_SCAN_T = 0;
 // starting and cleared once it has run 60 s with Wi-Fi still working. A restart in between (crash)
 // or Wi-Fi lost in that minute switches the bridge off, so the board can't end up unreachable.
 static const uint32_t OBD_TRIAL_MS = 60000;
-// RAM: the framework's Bluetooth is the full dual-mode stack. Start it only with this much free
+// RAM: classic-only Bluetooth (this build). Start it only with this much free
 // heap, and stop it again if less than OBD_HEAP_FLOOR is left afterwards (Wi-Fi needs it).
-static const uint32_t OBD_HEAP_NEED = 110000, OBD_HEAP_FLOOR = 32000, OBD_BLOCK_FLOOR = 10000;
+static const uint32_t OBD_HEAP_NEED = 60000, OBD_HEAP_FLOOR = 32000, OBD_BLOCK_FLOOR = 10000;
 static const uint32_t OBD_BOOT_WAIT_MS = 20000;  // let Wi-Fi come up first
 
 static bool wifi_in_use() {
