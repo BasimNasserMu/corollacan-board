@@ -1299,13 +1299,13 @@ static void obd_task(void *) {
         continue;
       }
       PREFS.putBool("obd_trial", true);
-      if (!BT.begin("BusTap", true)) {
+      if (!BT.begin("BusTap", true, true)) {  // master, BLE off
         obd_disable("Bluetooth did not start");
         BT.end();
         continue;
       }
       esp_coex_preference_set(ESP_COEX_PREFER_WIFI);  // keep the board reachable
-      BT.setPin(pin.length() ? pin.c_str() : "1234");
+      { const char *pc = pin.length() ? pin.c_str() : "1234"; BT.setPin(pc, strlen(pc)); }
       bt_up = true;
       last_try = 0;
       trial_since = millis();
@@ -1347,7 +1347,7 @@ static void obd_task(void *) {
     if (OBD_RECONNECT) {
       OBD_RECONNECT = false;
       if (BT.connected()) BT.disconnect();
-      BT.setPin(pin.length() ? pin.c_str() : "1234");
+      { const char *pc = pin.length() ? pin.c_str() : "1234"; BT.setPin(pc, strlen(pc)); }
       last_try = 0;
     }
     if (!BT.connected()) {
