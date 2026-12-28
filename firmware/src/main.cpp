@@ -14,6 +14,8 @@
 //     /rollback    POST: boot the previous firmware (admin login, parked only)
 //     /api/config  GET/POST the settings as JSON/form fields (admin login; used by the iOS app)
 //     /api/led     GET, or POST ?on=0|1: status LED switch;  /api/reboot  POST (admin login)
+//   Flash layout: 1.6.1 moves a board from default.csv (two 1.25 MB app slots) to min_spiffs.csv
+//             (two 1.9 MB slots) by itself, so 1.7+ (Bluetooth) fits and still updates over Wi-Fi.
 //   TCP 3333: the same SLCAN protocol as USB (read-only: t/T/r/R refused, no bitrate change).
 //             Non-standard "#1\r": the board then pushes "#<dashboard JSON>\r" whenever a value
 //             changes (at most every 50 ms) and at least once a second; "#0\r" stops it.
@@ -31,7 +33,9 @@
 #include <WiFi.h>
 
 #include "driver/twai.h"
+#include "esp_flash.h"
 #include "esp_ota_ops.h"
+#include "esp_partition.h"
 #include "freertos/ringbuf.h"
 
 // ---- settings ------------------------------------------------------------------------------
@@ -43,7 +47,7 @@ static const char *HOSTNAME = "corollacan";        // corollacan.local
 static const uint16_t TCP_PORT = 3333;
 static const int TCP_MAX = 4;
 static const uint32_t SERIAL_BAUD = 921600;
-static const char *FW_VERSION = "tcan485-lo 1.6";
+static const char *FW_VERSION = "tcan485-lo 1.6.1";
 
 static Preferences PREFS;  // NVS namespace "cfg": sta_ssid, sta_pass, sta2_ssid, sta2_pass, admin, led, ap_mode (ap_auto: 1.4)
 static void led_set(bool on);
@@ -94,6 +98,8 @@ static volatile int NET_OPEN = 0;  // TCP clients with the stream open
 static uint32_t FPS = 0;
 static uint32_t BITRATE = 500000;
 static RingbufHandle_t NET_RB = nullptr;  // SLCAN lines for the TCP clients
+static const char *LAYOUT = "?";  // flash layout: "big" (min_spiffs), "default" or "unknown"
+static String LAYOUT_NOTE;         // why the layout migration did not happen
 
 // dashboard push ("#1" on TCP): loop() builds the JSON, net_task sends it
 static volatile int NET_PUSH = 0;        // TCP clients that asked for it
@@ -639,6 +645,12 @@ static String build_stats() {
   twai_get_status_info(&st);
   JsonDocument s;
   s["fw"] = FW_VERSION;
+  {
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    s["layout"] = LAYOUT;
+    if (LAYOUT_NOTE.length()) s["layout_note"] = LAYOUT_NOTE;
+    if (run) s["slot_kb"] = run->size / 1024;
+  }
   s["uptime_s"] = millis() / 1000;
   s["bitrate"] = BITRATE;
   s["mode"] = "listen-only";
@@ -1156,6 +1168,94 @@ static void led_update() {
   else led(0, 0, 16);  // blue: no traffic
 }
 
+// ---- flash layout migration --------------------------------------------------------------------
+// Firmware 1.7 (Bluetooth OBD bridge) is ~1.6 MB: too big for the default 1.25 MB OTA slots.
+// min_spiffs.csv keeps nvs, otadata, app0 at 0x10000 and coredump where they are and only grows
+// both app slots (spiffs shrinks; this firmware has no file system). Done over OTA in two boots:
+//   1. running from app1: copy this image to app0, verify, boot app0 (old table, nothing at risk)
+//   2. running from app0: write the new table (one 4 KB sector, verified, old one put back if the
+//      write cannot be verified) and reboot. Only a power cut during that one sector write (~50 ms)
+//      would leave the board needing a USB flash.
+// Anything unexpected (unknown table, odd slots, read errors) leaves the board as it is.
+extern const uint8_t PART_OLD[] asm("_binary_data_part_old_bin_start");
+extern const uint8_t PART_NEW[] asm("_binary_data_part_new_bin_start");
+static const uint32_t PT_ADDR = 0x8000, PT_LEN = 0xC00, PT_SECTOR = 0x1000, APP0_ADDR = 0x10000;
+
+static bool pt_equals(const uint8_t *want) {
+  static uint8_t cur[PT_LEN];
+  if (esp_flash_read(esp_flash_default_chip, cur, PT_ADDR, PT_LEN) != ESP_OK) return false;
+  return memcmp(cur, want, PT_LEN) == 0;
+}
+
+// esp_flash aborts on writes to the partition table (CONFIG_SPI_FLASH_DANGEROUS_WRITE_ABORTS).
+// The check is the OS hook region_protected: run one call with a copy of the hooks without it.
+static esp_err_t pt_write(const uint8_t *table) {
+  // the tables live in flash, which cannot be read while the flash is being written: copy to RAM
+  static uint32_t ram[PT_LEN / 4];
+  memcpy(ram, table, PT_LEN);
+  esp_flash_t *chip = esp_flash_default_chip;
+  const esp_flash_os_functions_t *saved = chip->os_func;
+  static esp_flash_os_functions_t open_fn;
+  open_fn = *saved;
+  open_fn.region_protected = nullptr;
+  chip->os_func = &open_fn;
+  esp_err_t e = esp_flash_erase_region(chip, PT_ADDR, PT_SECTOR);
+  if (e == ESP_OK) e = esp_flash_write(chip, ram, PT_ADDR, PT_LEN);
+  chip->os_func = saved;
+  return e;
+}
+
+static void layout_migrate() {
+  if (pt_equals(PART_NEW)) { LAYOUT = "big"; return; }
+  if (!pt_equals(PART_OLD)) { LAYOUT = "unknown"; LAYOUT_NOTE = "partition table not recognised"; return; }
+  LAYOUT = "default";
+  const esp_partition_t *run = esp_ota_get_running_partition();
+  const esp_partition_t *app0 =
+    esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, nullptr);
+  if (!run || !app0 || app0->address != APP0_ADDR) { LAYOUT_NOTE = "unexpected slots"; return; }
+
+  if (run->address != APP0_ADDR) {
+    // step 1: copy the running image into app0, block by block, checking each block
+    if (run->size != app0->size) { LAYOUT_NOTE = "slot sizes differ"; return; }
+    led(0, 0, 16);
+    static uint8_t a[4096], b[4096];
+    if (esp_partition_erase_range(app0, 0, app0->size) != ESP_OK) { LAYOUT_NOTE = "erase failed"; return; }
+    for (uint32_t off = 0; off < run->size; off += sizeof(a)) {
+      if (esp_partition_read(run, off, a, sizeof(a)) != ESP_OK) { LAYOUT_NOTE = "read failed"; return; }
+      bool blank = true;
+      for (uint8_t x : a) if (x != 0xFF) { blank = false; break; }
+      if (!blank) {
+        if (esp_partition_write(app0, off, a, sizeof(a)) != ESP_OK ||
+            esp_partition_read(app0, off, b, sizeof(b)) != ESP_OK || memcmp(a, b, sizeof(a))) {
+          LAYOUT_NOTE = "copy failed";
+          return;
+        }
+      }
+      if ((off & 0xFFFF) == 0) delay(1);
+    }
+    // esp_ota_set_boot_partition checks the whole image before switching
+    if (esp_ota_set_boot_partition(app0) != ESP_OK) { LAYOUT_NOTE = "copy did not verify"; return; }
+    Serial.println("layout: copied to app0, rebooting");
+    delay(50);
+    ESP.restart();
+  }
+
+  // step 2: running from app0 with the old table. Keep this boot (else the bootloader would roll
+  // back to app1 after the reboot), then swap the table.
+  esp_ota_mark_app_valid_cancel_rollback();
+  led(16, 0, 16);
+  for (int tries = 0; tries < 3; tries++) {
+    if (pt_write(PART_NEW) == ESP_OK && pt_equals(PART_NEW)) {
+      Serial.println("layout: new partition table written, rebooting");
+      delay(50);
+      ESP.restart();
+    }
+  }
+  // could not write the new one: put the old one back so the next boot is the same as before
+  for (int tries = 0; tries < 5 && !pt_equals(PART_OLD); tries++) pt_write(PART_OLD);
+  LAYOUT_NOTE = "table write failed, kept the old one";
+}
+
 void setup() {
   Serial.setTxBufferSize(8192);
   Serial.setRxBufferSize(256);
@@ -1169,6 +1269,7 @@ void setup() {
   LED_ON = PREFS.getBool("led", true);
   led(16, 8, 0);  // orange: booting
   delay(20);
+  layout_migrate();  // before Wi-Fi and CAN start: nothing else is using the flash yet
 
   STA_SSID = PREFS.getString("sta_ssid", "");
   STA_PASS = PREFS.getString("sta_pass", "");

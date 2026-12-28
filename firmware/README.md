@@ -41,6 +41,25 @@ or USB flashing as the last resort.
 The built image is `.pio\build\tcan485\firmware.bin`. `/api/stats` shows the running slot (`partition`),
 its build time (`build`) and what `/rollback` would boot (`fw_other`).
 
+### Flash layout (1.6.1)
+
+Up to 1.6 the board used the framework's `default.csv`: two 1.25 MB app slots. Firmware 1.7 adds
+classic Bluetooth and is about 1.6 MB, so from 1.6.1 the board uses `min_spiffs.csv`: two 1.9 MB
+slots, with nvs, otadata, app0 (0x10000) and coredump at the same places. Settings are kept.
+
+1.6.1 moves a board over by itself after an OTA update, before Wi-Fi and CAN start:
+
+1. If it runs from app1, it copies itself to app0 block by block (each block read back), lets
+   `esp_ota_set_boot_partition` check the copy, and reboots into app0. LED blue.
+2. From app0 it rewrites the partition table at 0x8000 (one 4 KB sector, read back; up to 3
+   tries, else the old table is written back) and reboots. LED purple.
+
+Only a power cut during step 2's sector write (well under a second) would need a USB flash to fix.
+An unknown table, odd slots or any read error leaves the board unchanged. `/api/stats` reports
+`layout` (`big`, `default`, `unknown`), `slot_kb` and, if it did not move, `layout_note`.
+The two tables are `data/part_old.bin` and `data/part_new.bin` (from `gen_esp32part.py`). The
+migration was run in Espressif's QEMU from both slots, with the settings area checked unchanged.
+
 Releases: bump `FW_VERSION` in `src/main.cpp` and push to `main`. CI publishes `fw-<version>` with
 `firmware.bin` and `SHA256SUMS.txt`, which the iOS app downloads, checks and installs.
 
