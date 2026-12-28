@@ -53,7 +53,7 @@ static const char *HOSTNAME = "corollacan";        // corollacan.local
 static const uint16_t TCP_PORT = 3333;
 static const int TCP_MAX = 4;
 static const uint32_t SERIAL_BAUD = 921600;
-static const char *FW_VERSION = "tcan485-lo 1.7";
+static const char *FW_VERSION = "tcan485-lo 1.7.1";
 
 static Preferences PREFS;  // NVS namespace "cfg": sta_ssid, sta_pass, sta2_ssid, sta2_pass, admin, led, ap_mode (ap_auto: 1.4)
 static void led_set(bool on);
@@ -200,6 +200,32 @@ static void can_task(void *) {
   }
 }
 
+// Transceiver gating. The SN65HVD231 drives the bus from its D pin (our TX, GPIO27) whenever it is
+// powered and Rs (CAN_SE) is LOW. Before the TWAI controller owns GPIO27 that pin is not held
+// recessive, so the transceiver is kept in sleep (Rs HIGH) with TX driven HIGH until listen-only
+// CAN runs, and put back to sleep before every restart and around a bitrate change.
+static void can_quiet() {
+  pinMode(PIN_CAN_SE, OUTPUT);
+  digitalWrite(PIN_CAN_SE, HIGH);  // HVD231 sleep: driver off
+  gpio_reset_pin(PIN_CAN_TX);
+  pinMode(PIN_CAN_TX, OUTPUT);
+  digitalWrite(PIN_CAN_TX, HIGH);  // recessive
+}
+
+static void can_live() {
+  digitalWrite(PIN_CAN_SE, LOW);  // high-speed mode; the controller is listen-only
+}
+
+// every restart goes through here: quiet the transceiver first, then cut its 5 V
+static void safe_restart() {
+  twai_stop();
+  twai_driver_uninstall();
+  can_quiet();
+  digitalWrite(PIN_BOOST_EN, LOW);
+  delay(20);
+  ESP.restart();
+}
+
 static bool can_start(uint32_t bitrate) {
   twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(PIN_CAN_TX, PIN_CAN_RX, TWAI_MODE_LISTEN_ONLY);
   g.rx_queue_len = 512;
@@ -215,12 +241,14 @@ static bool can_start(uint32_t bitrate) {
   if (twai_driver_install(&g, &t, &f) != ESP_OK) return false;
   if (twai_start() != ESP_OK) return false;
   BITRATE = bitrate;
+  can_live();
   return true;
 }
 
 static void can_restart(uint32_t bitrate) {
   twai_stop();
   twai_driver_uninstall();
+  can_quiet();
   can_start(bitrate);
 }
 
@@ -987,7 +1015,7 @@ static void ota_done() {
   }
   web.send(200, "text/plain", "update OK, rebooting into the new firmware\n");
   delay(300);
-  ESP.restart();
+  safe_restart();
 }
 
 static void rollback() {
@@ -1009,7 +1037,7 @@ static void rollback() {
   }
   web.send(200, "text/plain", String("rolling back to ") + other->label + " (built " + d.date + " " + d.time + "), rebooting\n");
   delay(300);
-  ESP.restart();
+  safe_restart();
 }
 
 // GET /api/config: the settings without passwords.
@@ -1102,7 +1130,7 @@ static void api_reboot() {
   if (!admin()) return;
   json_reply(200, true, "Rebooting.");
   delay(300);
-  ESP.restart();
+  safe_restart();
 }
 
 // ---- OBD bridge: classic Bluetooth ELM327 <-> TCP 35000 ---------------------------------------
@@ -1515,7 +1543,7 @@ static void layout_migrate() {
     if (esp_ota_set_boot_partition(app0) != ESP_OK) { LAYOUT_NOTE = "copy did not verify"; return; }
     Serial.println("layout: copied to app0, rebooting");
     delay(50);
-    ESP.restart();
+    safe_restart();
   }
 
   // step 2: running from app0 with the old table. Keep this boot (else the bootloader would roll
@@ -1526,7 +1554,7 @@ static void layout_migrate() {
     if (pt_write(PART_NEW) == ESP_OK && pt_equals(PART_NEW)) {
       Serial.println("layout: new partition table written, rebooting");
       delay(50);
-      ESP.restart();
+      safe_restart();
     }
   }
   // could not write the new one: put the old one back so the next boot is the same as before
@@ -1539,10 +1567,11 @@ void setup() {
   Serial.setRxBufferSize(256);
   Serial.begin(SERIAL_BAUD);
 
+  // transceiver asleep with TX recessive before it gets power; can_start() wakes it once the
+  // controller is running listen-only
+  can_quiet();
   pinMode(PIN_BOOST_EN, OUTPUT);
   digitalWrite(PIN_BOOST_EN, HIGH);  // 5 V for the CAN transceiver
-  pinMode(PIN_CAN_SE, OUTPUT);
-  digitalWrite(PIN_CAN_SE, LOW);  // SN65HVD231 high-speed mode
   PREFS.begin("cfg", false);
   LED_ON = PREFS.getBool("led", true);
   led(16, 8, 0);  // orange: booting
