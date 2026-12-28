@@ -55,7 +55,7 @@ static const char *HOSTNAME = "corollacan";        // corollacan.local
 static const uint16_t TCP_PORT = 3333;
 static const int TCP_MAX = 4;
 static const uint32_t SERIAL_BAUD = 921600;
-static const char *FW_VERSION = "tcan485-lo 1.8.1";
+static const char *FW_VERSION = "tcan485-lo 1.8.2";
 
 static Preferences PREFS;  // NVS namespace "cfg": sta_ssid, sta_pass, sta2_ssid, sta2_pass, admin, led, ap_mode (ap_auto: 1.4)
 static void led_set(bool on);
@@ -1199,9 +1199,12 @@ static bool obd_serial(const String &a, Print &out) {
     xSemaphoreGive(OBD_LOCK);
     PREFS.putBool("obd_en", true);
   } else if (a != "obd") return false;
-  out.printf("obd on=%d state=%s heap=%u min=%u block=%u after_bt=%u\r", OBD_ON ? 1 : 0, obd_state_str(),
+  xSemaphoreTake(OBD_LOCK, portMAX_DELAY);
+  String err = OBD_ERROR;
+  xSemaphoreGive(OBD_LOCK);
+  out.printf("obd on=%d state=%s heap=%u min=%u block=%u after_bt=%u err=%s\r", OBD_ON ? 1 : 0, obd_state_str(),
              (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
-             (unsigned)OBD_HEAP_AFTER);
+             (unsigned)OBD_HEAP_AFTER, err.c_str());
   return true;
 }
 
