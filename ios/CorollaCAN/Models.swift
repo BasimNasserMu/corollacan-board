@@ -54,6 +54,13 @@ struct BoardStats: Decodable, Equatable, Sendable {
     let adminDefault: Bool?
     let fwOther: OtherSlot?
     let ap: Hotspot?  // firmware 1.4+
+    let layout: String?  // firmware 1.6.1+: "big" (1.9 MB slots), "default", "unknown"
+    let layoutNote: String?
+    let slotKb: Int?
+    let obd: String?  // firmware 1.7+: OBD bridge state
+
+    /// Bytes an update may have: the running slot's size (1.25 MB before 1.6.1 reported it).
+    var slotBytes: Int { (slotKb ?? 1280) * 1024 }
 
     /// "tcan485-lo 1.3" -> "1.3"
     var version: String { fw.split(separator: " ").last.map(String.init) ?? fw }

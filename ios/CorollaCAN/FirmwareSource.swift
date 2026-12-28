@@ -18,7 +18,7 @@ enum FirmwareSource {
         case missingAsset(String)
         case checksum
         case notEsp32Image
-        case tooBig(Int)
+        case tooBig(Int, Int)
 
         var errorDescription: String? {
             switch self {
@@ -26,13 +26,17 @@ enum FirmwareSource {
             case let .missingAsset(name): return "The release has no \(name)."
             case .checksum: return "The download doesn't match its SHA-256 checksum. Try again."
             case .notEsp32Image: return "That file isn't an ESP32 firmware image."
-            case let .tooBig(n): return "The image is \(n / 1024) KB, more than the board's 1280 KB slot."
+            case let .tooBig(n, slot): return "The image is \(n / 1024) KB, more than the board's \(slot / 1024) KB slot."
             }
         }
     }
 
-    /// Each OTA slot on the board is 0x140000 bytes.
+    /// Each OTA slot was 0x140000 bytes up to firmware 1.6; 1.6.1 moves the board to 0x1E0000.
     static let slotSize = 0x140000
+
+    /// The release that moves a board to the bigger flash layout. Boards still on the old
+    /// layout are offered this one first: newer firmware (1.7+, Bluetooth) doesn't fit there.
+    static let layoutStep = "1.6.1"
 
     static func version(ofTag tag: String) -> String {
         tag.hasPrefix("fw-") ? String(tag.dropFirst(3)) : tag
@@ -76,6 +80,20 @@ enum FirmwareSource {
         return r
     }
 
+    /// The release to offer this board: the newest, or the layout step if the board needs it
+    /// first. `step` is true when the layout step is offered in place of a newer release.
+    static func offer(for stats: BoardStats?) async throws -> (release: GitHubRelease, step: Bool) {
+        let all = try await releases()
+        guard let r = newest("fw-", in: all) else { throw Failure.noRelease }
+        let v = version(ofTag: r.tagName)
+        if let stats, stats.layout != "big", Version.isNewer(v, than: layoutStep),
+           Version.isNewer(layoutStep, than: stats.version),
+           let step = all.first(where: { $0.tagName == "fw-\(layoutStep)" }) {
+            return (step, true)
+        }
+        return (r, false)
+    }
+
     /// The SHA-256 listed for `name` in a SHA256SUMS.txt ("<hex>  <name>" lines).
     static func listedSha256(_ sums: Data, for name: String) -> String? {
         String(decoding: sums, as: UTF8.self)
@@ -88,29 +106,29 @@ enum FirmwareSource {
     }
 
     /// Downloads firmware.bin and checks it against SHA256SUMS.txt.
-    static func download(_ release: GitHubRelease) async throws -> Image {
+    static func download(_ release: GitHubRelease, slot: Int = slotSize) async throws -> Image {
         let sumData = try await fetch(release.asset("SHA256SUMS.txt").browserDownloadUrl)
         let data = try await fetch(release.asset("firmware.bin").browserDownloadUrl)
         let digest = sha256(data)
         guard listedSha256(sumData, for: "firmware.bin") == digest else { throw Failure.checksum }
-        try validate(data)
+        try validate(data, slot: slot)
         return Image(version: version(ofTag: release.tagName), data: data, sha256: digest, origin: "\(release.tagName) from GitHub")
     }
 
     /// A .bin picked from Files.
-    static func load(file url: URL) throws -> Image {
+    static func load(file url: URL, slot: Int = slotSize) throws -> Image {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let data = try Data(contentsOf: url)
-        try validate(data)
+        try validate(data, slot: slot)
         return Image(version: "?", data: data, sha256: sha256(data), origin: url.lastPathComponent)
     }
 
     /// Cheap checks before sending: ESP32 app images start with magic byte 0xE9 and must fit the slot.
     /// The board checks the full image again before it will boot it.
-    static func validate(_ data: Data) throws {
+    static func validate(_ data: Data, slot: Int) throws {
         guard data.count > 1024, data.first == 0xE9 else { throw Failure.notEsp32Image }
-        guard data.count <= slotSize else { throw Failure.tooBig(data.count) }
+        guard data.count <= slot else { throw Failure.tooBig(data.count, slot) }
     }
 
     static func sha256(_ data: Data) -> String {

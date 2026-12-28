@@ -14,6 +14,11 @@
 //     /rollback    POST: boot the previous firmware (admin login, parked only)
 //     /api/config  GET/POST the settings as JSON/form fields (admin login; used by the iOS app)
 //     /api/led     GET, or POST ?on=0|1: status LED switch;  /api/reboot  POST (admin login)
+//   TCP 35000: OBD bridge (off by default). The board connects to a classic-Bluetooth ELM327 adapter
+//             (e.g. Vgate iCar2) and relays bytes both ways, like a Wi-Fi ELM327. Requests that
+//             write or reset (04, 08, 10, 11, 14, 27, 28, 2E, 2F, 31, 34-37, 3B, 3D, 85) are refused
+//             while the car moves. The CAN controller itself stays listen-only.
+//     /api/obd     GET status and scan results; POST on=0|1, mac=, name=, pin=, scan=1 (admin login)
 //   Flash layout: 1.6.1 moves a board from default.csv (two 1.25 MB app slots) to min_spiffs.csv
 //             (two 1.9 MB slots) by itself, so 1.7+ (Bluetooth) fits and still updates over Wi-Fi.
 //   TCP 3333: the same SLCAN protocol as USB (read-only: t/T/r/R refused, no bitrate change).
@@ -26,6 +31,7 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <BluetoothSerial.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <Update.h>
@@ -47,7 +53,7 @@ static const char *HOSTNAME = "corollacan";        // corollacan.local
 static const uint16_t TCP_PORT = 3333;
 static const int TCP_MAX = 4;
 static const uint32_t SERIAL_BAUD = 921600;
-static const char *FW_VERSION = "tcan485-lo 1.6.1";
+static const char *FW_VERSION = "tcan485-lo 1.7";
 
 static Preferences PREFS;  // NVS namespace "cfg": sta_ssid, sta_pass, sta2_ssid, sta2_pass, admin, led, ap_mode (ap_auto: 1.4)
 static void led_set(bool on);
@@ -639,6 +645,7 @@ static void state_push() {
 }
 
 static void ap_stats(JsonObject o);
+static const char *obd_state_str();
 
 static String build_stats() {
   twai_status_info_t st = {};
@@ -666,6 +673,7 @@ static String build_stats() {
   s["tcp_clients"] = TCP_CLIENTS;
   s["tcp_open"] = NET_OPEN;
   s["tcp_push"] = NET_PUSH;
+  s["obd"] = obd_state_str();
   s["tcp_drops"] = NET_DROPS;
   s["ap_clients"] = WiFi.softAPgetStationNum();
   ap_stats(s["ap"].to<JsonObject>());
@@ -1097,6 +1105,274 @@ static void api_reboot() {
   ESP.restart();
 }
 
+// ---- OBD bridge: classic Bluetooth ELM327 <-> TCP 35000 ---------------------------------------
+// obd_task (core 1) owns the Bluetooth stack and the TCP port; the web handlers only set fields
+// under OBD_LOCK and raise flags. Bluetooth starts only while the bridge is switched on.
+static const uint16_t OBD_PORT = 35000;
+static BluetoothSerial BT;
+static WiFiServer OBD_TCP(OBD_PORT);
+static SemaphoreHandle_t OBD_LOCK = nullptr;
+static bool OBD_ON = false;                // NVS obd_on
+static String OBD_MAC, OBD_NAME, OBD_PIN;  // NVS obd_mac, obd_name, obd_pin (default 1234)
+static volatile bool OBD_SCAN_REQ = false, OBD_RECONNECT = false;
+enum ObdState : uint8_t { OBD_OFF, OBD_STARTING, OBD_NO_ADAPTER, OBD_CONNECTING, OBD_CONNECTED, OBD_SCANNING };
+static volatile uint8_t OBD_STATE = OBD_OFF;
+static volatile bool OBD_HAS_CLIENT = false;
+static volatile uint32_t OBD_TX = 0, OBD_RX = 0, OBD_BLOCKED = 0;
+static String OBD_ERROR;  // under OBD_LOCK
+struct ObdFound {
+  char mac[18];
+  char name[32];
+  int8_t rssi;
+};
+static const int OBD_FOUND_MAX = 12;
+static ObdFound OBD_FOUND[OBD_FOUND_MAX];  // under OBD_LOCK
+static int OBD_NFOUND = 0;
+static uint32_t OBD_SCAN_T = 0;
+
+static const char *obd_state_name(uint8_t s) {
+  switch (s) {
+    case OBD_STARTING: return "starting";
+    case OBD_NO_ADAPTER: return "no_adapter";
+    case OBD_CONNECTING: return "connecting";
+    case OBD_CONNECTED: return "connected";
+    case OBD_SCANNING: return "scanning";
+    default: return "off";
+  }
+}
+
+static void obd_error(const String &e) {
+  xSemaphoreTake(OBD_LOCK, portMAX_DELAY);
+  OBD_ERROR = e;
+  xSemaphoreGive(OBD_LOCK);
+}
+
+// OBD/UDS services that change something in an ECU (clear codes, resets, sessions, writes,
+// routines, downloads). Reads (01-0A except 04/08, 09, 19, 1A, 21, 22, 3E...) pass.
+static bool obd_writes(const char *line) {
+  char hex[4] = {0};
+  int n = 0;
+  for (const char *c = line; *c && n < 2; c++) {
+    if (*c == ' ') continue;
+    if (!isxdigit((unsigned char)*c)) return false;  // AT/ST commands and anything else
+    hex[n++] = *c;
+  }
+  if (n < 2) return false;
+  // the first byte must be followed only by hex: "ATZ" has non-hex after "A"
+  for (const char *c = line; *c; c++)
+    if (*c != ' ' && !isxdigit((unsigned char)*c)) return false;
+  int sid = strtol(hex, nullptr, 16);
+  switch (sid) {
+    case 0x04: case 0x08: case 0x10: case 0x11: case 0x14: case 0x27: case 0x28: case 0x2E:
+    case 0x2F: case 0x31: case 0x34: case 0x35: case 0x36: case 0x37: case 0x3B: case 0x3D:
+    case 0x85:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static void obd_task(void *) {
+  OBD_TCP.begin();
+  OBD_TCP.setNoDelay(true);
+  WiFiClient client;
+  bool bt_up = false;
+  uint32_t last_try = 0;
+  char line[96];
+  int ln = 0;
+  uint8_t buf[256];
+  for (;;) {
+    xSemaphoreTake(OBD_LOCK, portMAX_DELAY);
+    bool on = OBD_ON;
+    String mac = OBD_MAC, pin = OBD_PIN;
+    xSemaphoreGive(OBD_LOCK);
+
+    // TCP: one client; a new one replaces the old (an app reconnecting must not be locked out)
+    if (OBD_TCP.hasClient()) {
+      WiFiClient nc = OBD_TCP.available();
+      if (client.connected()) client.stop();
+      client = nc;
+      client.setNoDelay(true);
+      ln = 0;
+    }
+    if (!on) {
+      if (client.connected()) client.stop();
+      if (bt_up) {
+        BT.disconnect();
+        BT.end();
+        bt_up = false;
+      }
+      OBD_STATE = OBD_OFF;
+      OBD_HAS_CLIENT = false;
+      vTaskDelay(pdMS_TO_TICKS(200));
+      continue;
+    }
+    if (!bt_up) {
+      OBD_STATE = OBD_STARTING;
+      if (!BT.begin("BusTap", true)) {
+        obd_error("Bluetooth did not start");
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        continue;
+      }
+      BT.setPin(pin.length() ? pin.c_str() : "1234");
+      bt_up = true;
+      last_try = 0;
+    }
+    if (OBD_SCAN_REQ) {
+      OBD_STATE = OBD_SCANNING;
+      if (BT.connected()) BT.disconnect();
+      BTScanResults *r = BT.discover(8000);
+      xSemaphoreTake(OBD_LOCK, portMAX_DELAY);
+      OBD_NFOUND = 0;
+      for (int i = 0; r && i < r->getCount() && OBD_NFOUND < OBD_FOUND_MAX; i++) {
+        BTAdvertisedDevice *d = r->getDevice(i);
+        ObdFound &f = OBD_FOUND[OBD_NFOUND++];
+        snprintf(f.mac, sizeof(f.mac), "%s", d->getAddress().toString().c_str());
+        snprintf(f.name, sizeof(f.name), "%s", d->haveName() ? d->getName().c_str() : "");
+        f.rssi = d->haveRSSI() ? d->getRSSI() : 0;
+      }
+      OBD_SCAN_T = millis();
+      xSemaphoreGive(OBD_LOCK);
+      OBD_SCAN_REQ = false;
+      last_try = 0;
+    }
+    if (OBD_RECONNECT) {
+      OBD_RECONNECT = false;
+      if (BT.connected()) BT.disconnect();
+      BT.setPin(pin.length() ? pin.c_str() : "1234");
+      last_try = 0;
+    }
+    if (!BT.connected()) {
+      if (!mac.length()) {
+        OBD_STATE = OBD_NO_ADAPTER;
+      } else if (!last_try || millis() - last_try > 10000) {
+        OBD_STATE = OBD_CONNECTING;
+        BTAddress addr(mac);
+        bool ok = BT.connect(addr);
+        last_try = millis();
+        if (ok) obd_error("");
+        else obd_error("adapter did not answer (is it in the OBD port, car on?)");
+      }
+    }
+    bool bt_ok = BT.connected();
+    if (bt_ok) OBD_STATE = OBD_CONNECTED;
+    else if (OBD_STATE == OBD_CONNECTED) OBD_STATE = OBD_CONNECTING;
+    OBD_HAS_CLIENT = client.connected();
+
+    // client -> adapter, a line at a time so writes can be refused while moving
+    while (client.connected() && client.available()) {
+      char c = client.read();
+      if (c == '\n') continue;
+      if (c != '\r') {
+        if (ln < (int)sizeof(line) - 1) line[ln++] = c;
+        continue;
+      }
+      line[ln] = 0;
+      ln = 0;
+      String why;
+      if (obd_writes(line) && !parked(why)) {
+        OBD_BLOCKED++;
+        client.print("BLOCKED: car is moving\r\r>");
+        continue;
+      }
+      if (!bt_ok) {
+        client.print("NO ADAPTER\r\r>");
+        continue;
+      }
+      BT.write((const uint8_t *)line, strlen(line));
+      BT.write('\r');
+      OBD_TX++;
+    }
+    // adapter -> client
+    int n;
+    while (bt_ok && (n = BT.available()) > 0) {
+      n = BT.readBytes(buf, n > (int)sizeof(buf) ? sizeof(buf) : n);
+      if (n <= 0) break;
+      OBD_RX += n;
+      if (client.connected()) client.write(buf, n);
+    }
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
+}
+
+static const char *obd_state_str() { return obd_state_name(OBD_STATE); }
+
+static void obd_json(JsonObject o) {
+  o["on"] = OBD_ON;
+  o["state"] = obd_state_name(OBD_STATE);
+  o["port"] = OBD_PORT;
+  o["client"] = (bool)OBD_HAS_CLIENT;
+  o["tx"] = OBD_TX;
+  o["rx_bytes"] = OBD_RX;
+  o["blocked"] = OBD_BLOCKED;
+  xSemaphoreTake(OBD_LOCK, portMAX_DELAY);
+  o["mac"] = OBD_MAC;
+  o["name"] = OBD_NAME;
+  o["pin"] = OBD_PIN;
+  if (OBD_ERROR.length()) o["error"] = OBD_ERROR; else o["error"] = nullptr;
+  if (OBD_SCAN_T) o["scan_age_s"] = (millis() - OBD_SCAN_T) / 1000; else o["scan_age_s"] = nullptr;
+  JsonArray f = o["found"].to<JsonArray>();
+  for (int i = 0; i < OBD_NFOUND; i++) {
+    JsonObject d = f.add<JsonObject>();
+    d["mac"] = OBD_FOUND[i].mac;
+    d["name"] = OBD_FOUND[i].name;
+    d["rssi"] = OBD_FOUND[i].rssi;
+  }
+  xSemaphoreGive(OBD_LOCK);
+}
+
+static void api_obd_get() {
+  JsonDocument d;
+  obd_json(d.to<JsonObject>());
+  String out;
+  serializeJson(d, out);
+  send_json(out);
+}
+
+// POST /api/obd: on=0|1, mac=AA:BB:CC:DD:EE:FF (empty forgets it), name=, pin=, scan=1
+static void api_obd_post() {
+  if (!admin()) return;
+  bool changed = false;
+  xSemaphoreTake(OBD_LOCK, portMAX_DELAY);
+  if (web.hasArg("mac")) {
+    String m = web.arg("mac");
+    m.trim();
+    m.toLowerCase();
+    bool ok = m.length() == 0 || m.length() == 17;
+    for (int i = 0; ok && i < (int)m.length(); i++)
+      ok = (i % 3 == 2) ? m[i] == ':' : isxdigit((unsigned char)m[i]);
+    if (!ok) {
+      xSemaphoreGive(OBD_LOCK);
+      web.send(400, "text/plain", "mac must look like aa:bb:cc:dd:ee:ff\n");
+      return;
+    }
+    if (m != OBD_MAC) { OBD_MAC = m; PREFS.putString("obd_mac", m); changed = true; }
+  }
+  if (web.hasArg("name")) {
+    String n = web.arg("name").substring(0, 31);
+    OBD_NAME = n;
+    PREFS.putString("obd_name", n);
+  }
+  if (web.hasArg("pin")) {
+    String p = web.arg("pin").substring(0, 16);
+    if (p != OBD_PIN) { OBD_PIN = p; PREFS.putString("obd_pin", p); changed = true; }
+  }
+  if (web.hasArg("on")) {
+    OBD_ON = web.arg("on") == "1";
+    PREFS.putBool("obd_on", OBD_ON);
+  }
+  xSemaphoreGive(OBD_LOCK);
+  if (changed) OBD_RECONNECT = true;
+  if (web.arg("scan") == "1") {
+    if (!OBD_ON) {
+      web.send(409, "text/plain", "switch the OBD bridge on first\n");
+      return;
+    }
+    OBD_SCAN_REQ = true;
+  }
+  api_obd_get();
+}
+
 static void web_setup() {
   web.on("/setup", HTTP_GET, page_setup);
   web.on("/setup", HTTP_POST, page_setup);
@@ -1105,6 +1381,8 @@ static void web_setup() {
   web.on("/api/config", HTTP_GET, api_config_get);
   web.on("/api/config", HTTP_POST, api_config_post);
   web.on("/api/reboot", HTTP_POST, api_reboot);
+  web.on("/api/obd", HTTP_GET, api_obd_get);
+  web.on("/api/obd", HTTP_POST, api_obd_post);
   // POST /api/ap/confirm: any logged-in request over Wi-Fi confirms auto; this one just says so
   web.on("/api/ap/confirm", HTTP_POST, [] {
     if (!admin()) return;
@@ -1276,6 +1554,11 @@ void setup() {
   STA2_SSID = PREFS.getString("sta2_ssid", "");
   STA2_PASS = PREFS.getString("sta2_pass", "");
   ADMIN_PASS = PREFS.getString("admin", ADMIN_DEFAULT);
+  OBD_LOCK = xSemaphoreCreateMutex();
+  OBD_ON = PREFS.getBool("obd_on", false);
+  OBD_MAC = PREFS.getString("obd_mac", "");
+  OBD_NAME = PREFS.getString("obd_name", "");
+  OBD_PIN = PREFS.getString("obd_pin", "1234");
   AP_MODE = PREFS.getUChar("ap_mode", PREFS.getBool("ap_auto", false) ? AP_AUTO : AP_ALWAYS);
   if (AP_MODE > AP_OFF) AP_MODE = AP_ALWAYS;
   pinMode(PIN_BOOT, INPUT_PULLUP);
@@ -1300,6 +1583,8 @@ void setup() {
   MDNS.addService("slcan", "tcp", TCP_PORT);
   web_setup();
   xTaskCreatePinnedToCore(net_task, "net", 6144, nullptr, 2, nullptr, 0);
+  MDNS.addService("obd", "tcp", OBD_PORT);
+  xTaskCreatePinnedToCore(obd_task, "obd", 8192, nullptr, 1, nullptr, 1);
 
   // this firmware booted fine: keep it (matters only if the bootloader has rollback enabled)
   esp_ota_mark_app_valid_cancel_rollback();

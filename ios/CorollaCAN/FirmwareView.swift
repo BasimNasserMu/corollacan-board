@@ -5,6 +5,8 @@ struct FirmwareView: View {
     @Environment(BoardStore.self) private var store
 
     @State private var release: GitHubRelease?
+    /// The offered release is the 1.6.1 layout step, not the newest one.
+    @State private var layoutStep = false
     @State private var checking = false
     @State private var image: FirmwareSource.Image?
     @State private var downloading = false
@@ -39,11 +41,11 @@ struct FirmwareView: View {
             }
             .navigationTitle("Firmware")
             .toolbar { ToolbarItem(placement: .topBarTrailing) { LinkBadge() } }
-            .task { if release == nil { await check() } }
+            .task(id: "\(store.stats?.version ?? "")/\(store.stats?.layout ?? "")") { await check() }
             .refreshable { await check() }
             .fileImporter(isPresented: $pickFile, allowedContentTypes: [.data, .item]) { result in
                 do {
-                    image = try FirmwareSource.load(file: result.get())
+                    image = try FirmwareSource.load(file: result.get(), slot: store.stats?.slotBytes ?? FirmwareSource.slotSize)
                     status = nil
                 } catch {
                     show(error)
@@ -52,7 +54,9 @@ struct FirmwareView: View {
             .confirmationDialog(installTitle, isPresented: $confirmInstall, titleVisibility: .visible) {
                 Button("Install") { run(.install) }
             } message: {
-                Text("Park the car first: the board refuses updates while moving. CAN reading continues during the upload; the board restarts at the end (about 2 s).")
+                Text(image?.version == FirmwareSource.layoutStep
+                     ? "Park the car and keep its power on. After the upload the board restarts up to three times while it moves to the bigger flash layout (about 15 s). Settings are kept."
+                     : "Park the car first: the board refuses updates while moving. CAN reading continues during the upload; the board restarts at the end (about 2 s).")
             }
             .confirmationDialog("Go back to the previous firmware?", isPresented: $confirmRollback, titleVisibility: .visible) {
                 Button("Roll back", role: .destructive) { run(.rollback) }
@@ -88,6 +92,12 @@ struct FirmwareView: View {
                 LabeledContent("Version", value: s.version)
                 LabeledContent("Slot", value: s.partition ?? "?")
                 if let b = s.build { LabeledContent("Built", value: b) }
+                if let kb = s.slotKb {
+                    LabeledContent("Flash layout", value: "\(s.layout == "big" ? "Large" : "Standard"), \(kb) KB slots")
+                }
+                if let note = s.layoutNote {
+                    Label("Layout not changed: \(note)", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                }
                 LabeledContent("Previous firmware", value: s.fwOther.map { "\($0.partition), built \($0.built)" } ?? "none")
             } else {
                 Text("Not connected").foregroundStyle(.secondary)
@@ -101,7 +111,11 @@ struct FirmwareView: View {
                 HStack { ProgressView(); Text("Checking GitHub…").foregroundStyle(.secondary) }
             } else if let release {
                 let v = FirmwareSource.version(ofTag: release.tagName)
-                LabeledContent("Latest release", value: v)
+                LabeledContent(layoutStep ? "Next step" : "Latest release", value: v)
+                if layoutStep {
+                    Label("Install \(v) first. It moves the board to a bigger flash layout that newer firmware (Bluetooth OBD) needs, and keeps your settings. Then come back for the newest version.", systemImage: "arrow.up.square")
+                        .font(.footnote)
+                }
                 if let date = release.publishedAt {
                     LabeledContent("Published", value: date.formatted(date: .abbreviated, time: .omitted))
                 }
@@ -166,7 +180,9 @@ struct FirmwareView: View {
         checking = true
         defer { checking = false }
         do {
-            release = try await FirmwareSource.latest()
+            let o = try await FirmwareSource.offer(for: store.stats)
+            release = o.release
+            layoutStep = o.step
         } catch {
             release = nil
             show(error)
@@ -177,7 +193,7 @@ struct FirmwareView: View {
         downloading = true
         defer { downloading = false }
         do {
-            image = try await FirmwareSource.download(release)
+            image = try await FirmwareSource.download(release, slot: store.stats?.slotBytes ?? FirmwareSource.slotSize)
             status = nil
         } catch {
             show(error)
@@ -236,10 +252,17 @@ struct FirmwareView: View {
     private func waitForRestart() async {
         try? await Task.sleep(for: .seconds(3))
         store.reconnect()
-        for _ in 0..<20 {
+        // the layout step restarts up to three times
+        for _ in 0..<45 {
             try? await Task.sleep(for: .seconds(1))
             if let s = store.stats {
-                status = "Board is back, running \(s.version)."
+                if let note = s.layoutNote {
+                    status = "Board is back, running \(s.version). The flash layout was not changed: \(note)."
+                    failed = true
+                } else {
+                    status = "Board is back, running \(s.version)" + (s.layout == "big" ? " with the large flash layout." : ".")
+                }
+                await check()
                 return
             }
         }

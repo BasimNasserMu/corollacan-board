@@ -23,6 +23,8 @@ struct CorollaCANApp: App {
                     .tabItem { Label("Dashboard", systemImage: "gauge.with.dots.needle.67percent") }
                 LiveView()
                     .tabItem { Label("Live", systemImage: "waveform.path.ecg") }
+                ObdView()
+                    .tabItem { Label("OBD", systemImage: "stethoscope") }
                 FirmwareView()
                     .tabItem { Label("Firmware", systemImage: "arrow.down.circle") }
                 SettingsView()
