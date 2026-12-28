@@ -43,7 +43,9 @@ struct FirmwareView: View {
             .toolbar { ToolbarItem(placement: .topBarTrailing) { LinkBadge() } }
             .task(id: "\(store.stats?.version ?? "")/\(store.stats?.layout ?? "")") { await check() }
             .refreshable { await check() }
-            .fileImporter(isPresented: $pickFile, allowedContentTypes: [.data, .item]) { result in
+            // Files only: `.item` also matches folders, which switches the picker into a mode
+            // where tapping a file does nothing.
+            .fileImporter(isPresented: $pickFile, allowedContentTypes: Self.binTypes) { result in
                 do {
                     image = try FirmwareSource.load(file: result.get(), slot: store.stats?.slotBytes ?? FirmwareSource.slotSize)
                     status = nil
@@ -78,6 +80,13 @@ struct FirmwareView: View {
             }
         }
     }
+
+    /// What the Files picker lets you choose: any regular file (firmware.bin is plain data).
+    private static let binTypes: [UTType] = {
+        var types: [UTType] = [.data]
+        if let bin = UTType(filenameExtension: "bin"), !types.contains(bin) { types.append(bin) }
+        return types
+    }()
 
     private var installTitle: String {
         guard let image else { return "" }
