@@ -39,6 +39,7 @@
 #include <WiFi.h>
 
 #include "driver/twai.h"
+#include "esp_coexist.h"
 #include "esp_flash.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
@@ -53,7 +54,7 @@ static const char *HOSTNAME = "corollacan";        // corollacan.local
 static const uint16_t TCP_PORT = 3333;
 static const int TCP_MAX = 4;
 static const uint32_t SERIAL_BAUD = 921600;
-static const char *FW_VERSION = "tcan485-lo 1.7.1";
+static const char *FW_VERSION = "tcan485-lo 1.7.2";
 
 static Preferences PREFS;  // NVS namespace "cfg": sta_ssid, sta_pass, sta2_ssid, sta2_pass, admin, led, ap_mode (ap_auto: 1.4)
 static void led_set(bool on);
@@ -296,7 +297,7 @@ static void slcan_command(const char *c, Print &out, bool usb, bool &open) {
       if (c[1]) out.print("\a");
       else out.printf("%s\r", build_state().c_str());
       break;
-    case '!':  // non-standard, USB only: "!ap" status, "!ap=always", "!ap=auto"
+    case '!':  // non-standard, USB only: "!ap" status, "!ap=always|auto|off", "!obd", "!obd=off|on"
       if (usb && ap_serial(c + 1, out)) break;
       out.print("\a");
       break;
@@ -702,6 +703,9 @@ static String build_stats() {
   s["tcp_open"] = NET_OPEN;
   s["tcp_push"] = NET_PUSH;
   s["obd"] = obd_state_str();
+  s["heap_free"] = ESP.getFreeHeap();
+  s["heap_min"] = ESP.getMinFreeHeap();
+  s["heap_block"] = ESP.getMaxAllocHeap();
   s["tcp_drops"] = NET_DROPS;
   s["ap_clients"] = WiFi.softAPgetStationNum();
   ap_stats(s["ap"].to<JsonObject>());
@@ -896,8 +900,11 @@ static void ap_stats(JsonObject o) {
   o["via_sta"] = false;  // filled per request by /api/stats
 }
 
+static bool obd_serial(const String &a, Print &out);
+
 static bool ap_serial(const char *arg, Print &out) {
   String a(arg);
+  if (a.startsWith("obd")) return obd_serial(a, out);
   if (a.startsWith("ap=")) {
     int m = ap_mode_parse(a.substring(3));
     if (m < 0) return false;
@@ -1158,6 +1165,38 @@ static ObdFound OBD_FOUND[OBD_FOUND_MAX];  // under OBD_LOCK
 static int OBD_NFOUND = 0;
 static uint32_t OBD_SCAN_T = 0;
 
+// Guard: Bluetooth shares the radio and RAM with Wi-Fi. NVS obd_trial is set while Bluetooth is
+// starting and cleared once it has run 60 s with Wi-Fi still working. A restart in between (crash)
+// or Wi-Fi lost in that minute switches the bridge off, so the board can't end up unreachable.
+static const uint32_t OBD_TRIAL_MS = 60000;
+
+static bool wifi_in_use() {
+  return WiFi.status() == WL_CONNECTED || WiFi.softAPgetStationNum() > 0;
+}
+
+static void obd_disable(const char *why) {
+  xSemaphoreTake(OBD_LOCK, portMAX_DELAY);
+  OBD_ON = false;
+  OBD_ERROR = why;
+  xSemaphoreGive(OBD_LOCK);
+  PREFS.putBool("obd_on", false);
+  PREFS.putBool("obd_trial", false);
+}
+
+// USB: "!obd" status, "!obd=off", "!obd=on"
+static bool obd_serial(const String &a, Print &out) {
+  if (a == "obd=off") obd_disable("switched off over USB");
+  else if (a == "obd=on") {
+    xSemaphoreTake(OBD_LOCK, portMAX_DELAY);
+    OBD_ON = true;
+    OBD_ERROR = "";
+    xSemaphoreGive(OBD_LOCK);
+    PREFS.putBool("obd_on", true);
+  } else if (a != "obd") return false;
+  out.printf("obd on=%d state=%s heap=%u\r", OBD_ON ? 1 : 0, obd_state_str(), (unsigned)ESP.getFreeHeap());
+  return true;
+}
+
 static const char *obd_state_name(uint8_t s) {
   switch (s) {
     case OBD_STARTING: return "starting";
@@ -1206,6 +1245,8 @@ static void obd_task(void *) {
   WiFiClient client;
   bool bt_up = false;
   uint32_t last_try = 0;
+  uint32_t trial_since = 0;  // Bluetooth start time while the guard is armed
+  bool wifi_before = false;
   char line[96];
   int ln = 0;
   uint8_t buf[256];
@@ -1237,14 +1278,30 @@ static void obd_task(void *) {
     }
     if (!bt_up) {
       OBD_STATE = OBD_STARTING;
-      if (!BT.begin("BusTap", true)) {
-        obd_error("Bluetooth did not start");
-        vTaskDelay(pdMS_TO_TICKS(2000));
+      wifi_before = wifi_in_use();
+      PREFS.putBool("obd_trial", true);
+      if (ESP.getFreeHeap() < 60000) {
+        obd_disable("not enough free memory for Bluetooth");
         continue;
       }
+      if (!BT.begin("BusTap", true)) {
+        obd_disable("Bluetooth did not start");
+        BT.end();
+        continue;
+      }
+      esp_coex_preference_set(ESP_COEX_PREFER_WIFI);  // keep the board reachable
       BT.setPin(pin.length() ? pin.c_str() : "1234");
       bt_up = true;
       last_try = 0;
+      trial_since = millis();
+    }
+    if (trial_since && millis() - trial_since > OBD_TRIAL_MS) {
+      trial_since = 0;
+      if (wifi_before && !wifi_in_use()) {
+        obd_disable("switched off: Wi-Fi dropped after Bluetooth started");
+        continue;
+      }
+      PREFS.putBool("obd_trial", false);
     }
     if (OBD_SCAN_REQ) {
       OBD_STATE = OBD_SCANNING;
@@ -1588,6 +1645,15 @@ void setup() {
   OBD_MAC = PREFS.getString("obd_mac", "");
   OBD_NAME = PREFS.getString("obd_name", "");
   OBD_PIN = PREFS.getString("obd_pin", "1234");
+  if (PREFS.getBool("obd_trial", false)) {
+    // the last start of Bluetooth did not survive its first minute
+    PREFS.putBool("obd_trial", false);
+    if (OBD_ON) {
+      OBD_ON = false;
+      PREFS.putBool("obd_on", false);
+      OBD_ERROR = "switched off: the board restarted while Bluetooth was starting";
+    }
+  }
   AP_MODE = PREFS.getUChar("ap_mode", PREFS.getBool("ap_auto", false) ? AP_AUTO : AP_ALWAYS);
   if (AP_MODE > AP_OFF) AP_MODE = AP_ALWAYS;
   pinMode(PIN_BOOT, INPUT_PULLUP);
