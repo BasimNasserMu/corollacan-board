@@ -30,6 +30,7 @@
 //   ME2107_EN 16 (5 V boost for the CAN/RS485 transceivers, HIGH = on), WS2812 LED 4.
 
 #include <Arduino.h>
+#include <memory>
 #include <ArduinoJson.h>
 #include <BluetoothSerial.h>
 #include <ESPmDNS.h>
@@ -54,7 +55,7 @@ static const char *HOSTNAME = "corollacan";        // corollacan.local
 static const uint16_t TCP_PORT = 3333;
 static const int TCP_MAX = 4;
 static const uint32_t SERIAL_BAUD = 921600;
-static const char *FW_VERSION = "tcan485-lo 1.7.2";
+static const char *FW_VERSION = "tcan485-lo 1.7.3";
 
 static Preferences PREFS;  // NVS namespace "cfg": sta_ssid, sta_pass, sta2_ssid, sta2_pass, admin, led, ap_mode (ap_auto: 1.4)
 static void led_set(bool on);
@@ -1147,13 +1148,14 @@ static const uint16_t OBD_PORT = 35000;
 static BluetoothSerial BT;
 static WiFiServer OBD_TCP(OBD_PORT);
 static SemaphoreHandle_t OBD_LOCK = nullptr;
-static bool OBD_ON = false;                // NVS obd_on
+static bool OBD_ON = false;                // NVS obd_en (1.7.1-1.7.2 used obd_on; ignored)
 static String OBD_MAC, OBD_NAME, OBD_PIN;  // NVS obd_mac, obd_name, obd_pin (default 1234)
 static volatile bool OBD_SCAN_REQ = false, OBD_RECONNECT = false;
 enum ObdState : uint8_t { OBD_OFF, OBD_STARTING, OBD_NO_ADAPTER, OBD_CONNECTING, OBD_CONNECTED, OBD_SCANNING };
 static volatile uint8_t OBD_STATE = OBD_OFF;
 static volatile bool OBD_HAS_CLIENT = false;
 static volatile uint32_t OBD_TX = 0, OBD_RX = 0, OBD_BLOCKED = 0;
+static volatile uint32_t OBD_HEAP_AFTER = 0;  // free heap right after Bluetooth started
 static String OBD_ERROR;  // under OBD_LOCK
 struct ObdFound {
   char mac[18];
@@ -1169,6 +1171,10 @@ static uint32_t OBD_SCAN_T = 0;
 // starting and cleared once it has run 60 s with Wi-Fi still working. A restart in between (crash)
 // or Wi-Fi lost in that minute switches the bridge off, so the board can't end up unreachable.
 static const uint32_t OBD_TRIAL_MS = 60000;
+// RAM: the framework's Bluetooth is the full dual-mode stack. Start it only with this much free
+// heap, and stop it again if less than OBD_HEAP_FLOOR is left afterwards (Wi-Fi needs it).
+static const uint32_t OBD_HEAP_NEED = 110000, OBD_HEAP_FLOOR = 32000, OBD_BLOCK_FLOOR = 10000;
+static const uint32_t OBD_BOOT_WAIT_MS = 20000;  // let Wi-Fi come up first
 
 static bool wifi_in_use() {
   return WiFi.status() == WL_CONNECTED || WiFi.softAPgetStationNum() > 0;
@@ -1179,7 +1185,7 @@ static void obd_disable(const char *why) {
   OBD_ON = false;
   OBD_ERROR = why;
   xSemaphoreGive(OBD_LOCK);
-  PREFS.putBool("obd_on", false);
+  PREFS.putBool("obd_en", false);
   PREFS.putBool("obd_trial", false);
 }
 
@@ -1191,9 +1197,11 @@ static bool obd_serial(const String &a, Print &out) {
     OBD_ON = true;
     OBD_ERROR = "";
     xSemaphoreGive(OBD_LOCK);
-    PREFS.putBool("obd_on", true);
+    PREFS.putBool("obd_en", true);
   } else if (a != "obd") return false;
-  out.printf("obd on=%d state=%s heap=%u\r", OBD_ON ? 1 : 0, obd_state_str(), (unsigned)ESP.getFreeHeap());
+  out.printf("obd on=%d state=%s heap=%u min=%u block=%u after_bt=%u\r", OBD_ON ? 1 : 0, obd_state_str(),
+             (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
+             (unsigned)OBD_HEAP_AFTER);
   return true;
 }
 
@@ -1278,12 +1286,19 @@ static void obd_task(void *) {
     }
     if (!bt_up) {
       OBD_STATE = OBD_STARTING;
-      wifi_before = wifi_in_use();
-      PREFS.putBool("obd_trial", true);
-      if (ESP.getFreeHeap() < 60000) {
-        obd_disable("not enough free memory for Bluetooth");
+      if (millis() < OBD_BOOT_WAIT_MS) {
+        vTaskDelay(pdMS_TO_TICKS(200));
         continue;
       }
+      wifi_before = wifi_in_use();
+      if (ESP.getFreeHeap() < OBD_HEAP_NEED) {
+        char why[96];
+        snprintf(why, sizeof(why), "not enough free memory for Bluetooth (%u KB free, needs %u KB)",
+                 (unsigned)(ESP.getFreeHeap() / 1024), (unsigned)(OBD_HEAP_NEED / 1024));
+        obd_disable(why);
+        continue;
+      }
+      PREFS.putBool("obd_trial", true);
       if (!BT.begin("BusTap", true)) {
         obd_disable("Bluetooth did not start");
         BT.end();
@@ -1294,6 +1309,14 @@ static void obd_task(void *) {
       bt_up = true;
       last_try = 0;
       trial_since = millis();
+      OBD_HEAP_AFTER = ESP.getFreeHeap();
+    }
+    if (ESP.getFreeHeap() < OBD_HEAP_FLOOR || ESP.getMaxAllocHeap() < OBD_BLOCK_FLOOR) {
+      char why[96];
+      snprintf(why, sizeof(why), "switched off: only %u KB RAM left with Bluetooth on",
+               (unsigned)(ESP.getFreeHeap() / 1024));
+      obd_disable(why);  // the !on branch above stops Bluetooth and frees its memory
+      continue;
     }
     if (trial_since && millis() - trial_since > OBD_TRIAL_MS) {
       trial_since = 0;
@@ -1390,6 +1413,8 @@ static void obd_json(JsonObject o) {
   o["tx"] = OBD_TX;
   o["rx_bytes"] = OBD_RX;
   o["blocked"] = OBD_BLOCKED;
+  o["heap_free"] = ESP.getFreeHeap();
+  o["heap_after_bt"] = OBD_HEAP_AFTER;
   xSemaphoreTake(OBD_LOCK, portMAX_DELAY);
   o["mac"] = OBD_MAC;
   o["name"] = OBD_NAME;
@@ -1444,7 +1469,7 @@ static void api_obd_post() {
   }
   if (web.hasArg("on")) {
     OBD_ON = web.arg("on") == "1";
-    PREFS.putBool("obd_on", OBD_ON);
+    PREFS.putBool("obd_en", OBD_ON);
   }
   xSemaphoreGive(OBD_LOCK);
   if (changed) OBD_RECONNECT = true;
@@ -1544,18 +1569,20 @@ extern const uint8_t PART_OLD[] asm("_binary_data_part_old_bin_start");
 extern const uint8_t PART_NEW[] asm("_binary_data_part_new_bin_start");
 static const uint32_t PT_ADDR = 0x8000, PT_LEN = 0xC00, PT_SECTOR = 0x1000, APP0_ADDR = 0x10000;
 
+// buffers come from the heap and go back right away: Bluetooth needs every KB later
 static bool pt_equals(const uint8_t *want) {
-  static uint8_t cur[PT_LEN];
-  if (esp_flash_read(esp_flash_default_chip, cur, PT_ADDR, PT_LEN) != ESP_OK) return false;
-  return memcmp(cur, want, PT_LEN) == 0;
+  std::unique_ptr<uint8_t[]> cur(new (std::nothrow) uint8_t[PT_LEN]);
+  if (!cur || esp_flash_read(esp_flash_default_chip, cur.get(), PT_ADDR, PT_LEN) != ESP_OK) return false;
+  return memcmp(cur.get(), want, PT_LEN) == 0;
 }
 
 // esp_flash aborts on writes to the partition table (CONFIG_SPI_FLASH_DANGEROUS_WRITE_ABORTS).
 // The check is the OS hook region_protected: run one call with a copy of the hooks without it.
 static esp_err_t pt_write(const uint8_t *table) {
   // the tables live in flash, which cannot be read while the flash is being written: copy to RAM
-  static uint32_t ram[PT_LEN / 4];
-  memcpy(ram, table, PT_LEN);
+  std::unique_ptr<uint32_t[]> ram(new (std::nothrow) uint32_t[PT_LEN / 4]);
+  if (!ram) return ESP_ERR_NO_MEM;
+  memcpy(ram.get(), table, PT_LEN);
   esp_flash_t *chip = esp_flash_default_chip;
   const esp_flash_os_functions_t *saved = chip->os_func;
   static esp_flash_os_functions_t open_fn;
@@ -1563,7 +1590,7 @@ static esp_err_t pt_write(const uint8_t *table) {
   open_fn.region_protected = nullptr;
   chip->os_func = &open_fn;
   esp_err_t e = esp_flash_erase_region(chip, PT_ADDR, PT_SECTOR);
-  if (e == ESP_OK) e = esp_flash_write(chip, ram, PT_ADDR, PT_LEN);
+  if (e == ESP_OK) e = esp_flash_write(chip, ram.get(), PT_ADDR, PT_LEN);
   chip->os_func = saved;
   return e;
 }
@@ -1581,15 +1608,18 @@ static void layout_migrate() {
     // step 1: copy the running image into app0, block by block, checking each block
     if (run->size != app0->size) { LAYOUT_NOTE = "slot sizes differ"; return; }
     led(0, 0, 16);
-    static uint8_t a[4096], b[4096];
+    const uint32_t BLK = 4096;
+    std::unique_ptr<uint8_t[]> ab(new (std::nothrow) uint8_t[2 * BLK]);
+    if (!ab) { LAYOUT_NOTE = "no memory for the copy"; return; }
+    uint8_t *a = ab.get(), *b = ab.get() + BLK;
     if (esp_partition_erase_range(app0, 0, app0->size) != ESP_OK) { LAYOUT_NOTE = "erase failed"; return; }
-    for (uint32_t off = 0; off < run->size; off += sizeof(a)) {
-      if (esp_partition_read(run, off, a, sizeof(a)) != ESP_OK) { LAYOUT_NOTE = "read failed"; return; }
+    for (uint32_t off = 0; off < run->size; off += BLK) {
+      if (esp_partition_read(run, off, a, BLK) != ESP_OK) { LAYOUT_NOTE = "read failed"; return; }
       bool blank = true;
-      for (uint8_t x : a) if (x != 0xFF) { blank = false; break; }
+      for (uint32_t i = 0; i < BLK; i++) if (a[i] != 0xFF) { blank = false; break; }
       if (!blank) {
-        if (esp_partition_write(app0, off, a, sizeof(a)) != ESP_OK ||
-            esp_partition_read(app0, off, b, sizeof(b)) != ESP_OK || memcmp(a, b, sizeof(a))) {
+        if (esp_partition_write(app0, off, a, BLK) != ESP_OK ||
+            esp_partition_read(app0, off, b, BLK) != ESP_OK || memcmp(a, b, BLK)) {
           LAYOUT_NOTE = "copy failed";
           return;
         }
@@ -1641,7 +1671,7 @@ void setup() {
   STA2_PASS = PREFS.getString("sta2_pass", "");
   ADMIN_PASS = PREFS.getString("admin", ADMIN_DEFAULT);
   OBD_LOCK = xSemaphoreCreateMutex();
-  OBD_ON = PREFS.getBool("obd_on", false);
+  OBD_ON = PREFS.getBool("obd_en", false);
   OBD_MAC = PREFS.getString("obd_mac", "");
   OBD_NAME = PREFS.getString("obd_name", "");
   OBD_PIN = PREFS.getString("obd_pin", "1234");
@@ -1650,7 +1680,7 @@ void setup() {
     PREFS.putBool("obd_trial", false);
     if (OBD_ON) {
       OBD_ON = false;
-      PREFS.putBool("obd_on", false);
+      PREFS.putBool("obd_en", false);
       OBD_ERROR = "switched off: the board restarted while Bluetooth was starting";
     }
   }
@@ -1658,7 +1688,7 @@ void setup() {
   if (AP_MODE > AP_OFF) AP_MODE = AP_ALWAYS;
   pinMode(PIN_BOOT, INPUT_PULLUP);
 
-  NET_RB = xRingbufferCreate(32768, RINGBUF_TYPE_BYTEBUF);
+  NET_RB = xRingbufferCreate(16384, RINGBUF_TYPE_BYTEBUF);
   PUSH_LOCK = xSemaphoreCreateMutex();
   if (!can_start(500000)) led(16, 0, 0);
   xTaskCreatePinnedToCore(can_task, "can", 4096, nullptr, 5, nullptr, 1);
