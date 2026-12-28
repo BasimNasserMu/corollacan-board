@@ -38,8 +38,14 @@ enum FirmwareSource {
     /// layout are offered this one first: newer firmware (1.7+, Bluetooth) doesn't fit there.
     static let layoutStep = "1.6.1"
 
+    /// Test builds of a branch, published as prereleases "bt-test-<version>". The app never
+    /// offers them as updates; they are listed separately so they install without Files.
+    static let testPrefix = "bt-test-"
+
     static func version(ofTag tag: String) -> String {
-        tag.hasPrefix("fw-") ? String(tag.dropFirst(3)) : tag
+        if tag.hasPrefix("fw-") { return String(tag.dropFirst(3)) }
+        if tag.hasPrefix(testPrefix) { return "\(tag.dropFirst(testPrefix.count)) (test)" }
+        return tag
     }
 
     /// All releases of the repo (firmware "fw-*" and app "app-*"), from the public releases feed.
@@ -82,16 +88,18 @@ enum FirmwareSource {
 
     /// The release to offer this board: the newest, or the layout step if the board needs it
     /// first. `step` is true when the layout step is offered in place of a newer release.
-    static func offer(for stats: BoardStats?) async throws -> (release: GitHubRelease, step: Bool) {
+    /// `test` is the newest test build, if any.
+    static func offer(for stats: BoardStats?) async throws -> (release: GitHubRelease, step: Bool, test: GitHubRelease?) {
         let all = try await releases()
+        let test = newest(testPrefix, in: all)
         guard let r = newest("fw-", in: all) else { throw Failure.noRelease }
         let v = version(ofTag: r.tagName)
         if let stats, stats.layout != "big", Version.isNewer(v, than: layoutStep),
            Version.isNewer(layoutStep, than: stats.version),
            let step = all.first(where: { $0.tagName == "fw-\(layoutStep)" }) {
-            return (step, true)
+            return (step, true, test)
         }
-        return (r, false)
+        return (r, false, test)
     }
 
     /// The SHA-256 listed for `name` in a SHA256SUMS.txt ("<hex>  <name>" lines).

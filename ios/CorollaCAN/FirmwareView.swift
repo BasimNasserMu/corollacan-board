@@ -5,6 +5,7 @@ struct FirmwareView: View {
     @Environment(BoardStore.self) private var store
 
     @State private var release: GitHubRelease?
+    @State private var testBuild: GitHubRelease?
     /// The offered release is the 1.6.1 layout step, not the newest one.
     @State private var layoutStep = false
     @State private var checking = false
@@ -30,6 +31,7 @@ struct FirmwareView: View {
             Form {
                 installedSection
                 updateSection
+                if let testBuild { testSection(testBuild) }
                 if image != nil { installSection }
                 if let status {
                     Section {
@@ -151,6 +153,21 @@ struct FirmwareView: View {
         }
     }
 
+    private func testSection(_ build: GitHubRelease) -> some View {
+        Section {
+            LabeledContent("Test build", value: FirmwareSource.version(ofTag: build.tagName))
+            if let date = build.publishedAt {
+                LabeledContent("Published", value: date.formatted(date: .abbreviated, time: .shortened))
+            }
+            Button("Download test build") { Task { await download(build) } }
+                .disabled(busy)
+        } header: {
+            Text("Test builds")
+        } footer: {
+            Text("Experimental firmware from a branch. Install only when you are testing it; roll back here if it misbehaves.")
+        }
+    }
+
     private var installSection: some View {
         Section("Ready to install") {
             if let image {
@@ -192,6 +209,7 @@ struct FirmwareView: View {
             let o = try await FirmwareSource.offer(for: store.stats)
             release = o.release
             layoutStep = o.step
+            testBuild = o.test
         } catch {
             release = nil
             show(error)
